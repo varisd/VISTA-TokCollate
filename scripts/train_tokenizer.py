@@ -4,11 +4,12 @@
 Supported tokenizer families:
 - bpe: standard byte-level BPE
 - wordpiece: byte-level WordPiece tokenizer
-- parity_aware_bpe: byte-level Parity-Aware BPE (using native ParityBpeTrainer and --ratios JSON)
-- evolutionary: evolutionary tokenizer (UFAL evolutionary-tokenizer submodule)
+- parity_aware_bpe: byte-level Parity-Aware BPE (using ParityBpeTrainer and --ratios JSON)
+- evolutionary: evolutionary PathPiece tokenizer (UFAL evolutionary-tokenizer submodule)
+  using named frontier presets (--evo-config): c1.0_p0, c1.0_p2, c1.0_p5, t20_p0, q50_t20_p35
 
 Default save location:
-    data/tokenizers/tokenizer.<tokenizer_type>.<vocab_size>
+    data/tokenizers/tokenizer.<tokenizer_type>[.<evo_config>].<vocab_size>
 """
 from __future__ import annotations
 
@@ -42,6 +43,54 @@ logger = logging.getLogger(__name__)
 DEFAULT_OUTPUT_PREFIX = Path("data/tokenizers/tokenizer")
 DEFAULT_SPECIAL_TOKENS = ["<unk>", "<pad>", "<bos>", "<eos>", "<mask>"]
 MAX_DOC_CHARS = 50_000
+
+# Pareto-optimal evolutionary presets derived from the preliminary analysis
+EVOLUTIONARY_PRESETS: dict[str, dict[str, float | int]] = {
+    "c1.0_p0": {
+        "compression": 1.0,
+        "cross_lingual_consistency": 0.0,
+        "tail_cost": 0.0,
+        "cvar_k": 10,
+        "ngram_per_language_fraction": 0.0,
+    },
+    "c1.0_p2": {
+        "compression": 1.0,
+        "cross_lingual_consistency": 2.0,
+        "tail_cost": 0.0,
+        "cvar_k": 10,
+        "ngram_per_language_fraction": 0.0,
+    },
+    "c1.0_p5": {
+        "compression": 1.0,
+        "cross_lingual_consistency": 5.0,
+        "tail_cost": 0.0,
+        "cvar_k": 10,
+        "ngram_per_language_fraction": 0.0,
+    },
+    "t20_p0": {
+        "compression": 1.0,
+        "cross_lingual_consistency": 0.0,
+        "tail_cost": 20.0,
+        "cvar_k": 10,
+        "ngram_per_language_fraction": 0.5,
+    },
+    "q50_t20_p35": {
+        "compression": 1.0,
+        "cross_lingual_consistency": 35.0,
+        "tail_cost": 20.0,
+        "cvar_k": 10,
+        "ngram_per_language_fraction": 0.5,
+    },
+}
+
+# Fixed structural settings shared across all evolutionary presets
+EVO_GENERATIONS = 200
+EVO_POPULATION_SIZE = 100
+EVO_ELITE_SIZE = 20
+EVO_MUTATION_RATE = 0.7
+EVO_CROSSOVER_RATE = 0.7
+EVO_DIVERSITY_WEIGHT = 0.1
+EVO_MAX_PRETOKENS_PER_FILE = 500_000
 
 
 def iter_tsv_records(
@@ -165,32 +214,40 @@ def prepare_evolutionary_language_files(
     return files
 
 
+def resolve_parity_bpe_seed(parity_bpe_path: Path | None, output_dir: Path) -> list[str] | None:
+    """Accept either a vocabulary.json or a HuggingFace tokenizer.json and return [vocabulary.json]."""
+    if parity_bpe_path is None:
+        return None
+    if not parity_bpe_path.exists():
+        raise FileNotFoundError(f"Parity-aware BPE seed file not found: {parity_bpe_path}")
+
+    data = json.loads(parity_bpe_path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and isinstance(data.get("vocabulary"), list):
+        return [str(parity_bpe_path)]
+
+    # Convert HF tokenizer.json -> vocabulary.json for seeding the evolutionary population
+    tok = Tokenizer.from_file(str(parity_bpe_path))
+    vocab_out = output_dir / "parity_bpe_seed_vocabulary.json"
+    vocab_out.write_text(
+        json.dumps({"vocabulary": sorted(tok.get_vocab().keys())}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    logger.info("Exported parity-aware BPE seed vocabulary to %s", vocab_out)
+    return [str(vocab_out)]
+
+
 def train_evolutionary(
     *,
     corpus_path: Path,
     output_dir: Path,
     vocab_size: int,
+    evo_config_name: str,
     max_lines: int | None,
     max_bytes: int | None,
     submodule_dir: Path,
-    evo_tokenizer_type: str,
-    evo_generations: int,
-    evo_population_size: int,
-    evo_elite_size: int,
-    evo_mutation_rate: float,
-    evo_crossover_rate: float,
-    evo_mutation_count: int,
-    evo_ngram_max_length: int,
-    evo_ngram_top_k: int,
-    evo_num_bpe_individuals: int | None,
-    evo_num_random_ngram_individuals: int,
-    evo_weight_compression: float,
-    evo_weight_unk_penalty: float,
-    evo_weight_token_usage: float,
-    evo_weight_cross_lingual_consistency: float,
-    evo_weight_diversity: float,
+    parity_bpe_seed_path: Path | None,
 ) -> int:
-    """Train the UFAL evolutionary tokenizer and return resulting vocabulary size."""
+    """Train the UFAL evolutionary PathPiece tokenizer using one of the frontier presets."""
     if not submodule_dir.exists():
         raise FileNotFoundError(
             f"Evolutionary tokenizer submodule directory not found: {submodule_dir}"
@@ -206,6 +263,11 @@ def train_evolutionary(
             "Could not import evolutionary_training from the evolutionary-tokenizer submodule."
         ) from exc
 
+    preset = EVOLUTIONARY_PRESETS[evo_config_name]
+    parity_bpe_files = resolve_parity_bpe_seed(parity_bpe_seed_path, output_dir)
+    num_bpe_individuals = (EVO_POPULATION_SIZE - 1) if parity_bpe_files else EVO_POPULATION_SIZE
+    mutation_count = max(1, vocab_size // 400)
+
     corpora_dir = output_dir / "evolutionary_corpora"
     language_files = prepare_evolutionary_language_files(
         corpus_path,
@@ -214,8 +276,9 @@ def train_evolutionary(
         max_bytes=max_bytes,
     )
     logger.info(
-        "Prepared %d language files for evolutionary training at %s",
+        "Prepared %d language files for evolutionary training (%s) at %s",
         len(language_files),
+        evo_config_name,
         corpora_dir,
     )
 
@@ -223,30 +286,34 @@ def train_evolutionary(
         monolingual_data_files=[str(p) for p in language_files],
         parallel_data_files=[str(p) for p in language_files],
         vocab_size=vocab_size,
-        generations=evo_generations,
-        population_size=evo_population_size,
-        elite_size=evo_elite_size,
-        mutation_rate=evo_mutation_rate,
-        crossover_rate=evo_crossover_rate,
+        generations=EVO_GENERATIONS,
+        population_size=EVO_POPULATION_SIZE,
+        elite_size=EVO_ELITE_SIZE,
+        mutation_rate=EVO_MUTATION_RATE,
+        crossover_rate=EVO_CROSSOVER_RATE,
         fitness_weights={
-            "compression": evo_weight_compression,
-            "unk_penalty": evo_weight_unk_penalty,
-            "token_usage": evo_weight_token_usage,
-            "cross_lingual_consistency": evo_weight_cross_lingual_consistency,
-            "diversity": evo_weight_diversity,
+            "compression": float(preset["compression"]),
+            "unk_penalty": 0.0,
+            "token_usage": 0.0,
+            "cross_lingual_consistency": float(preset["cross_lingual_consistency"]),
+            "tail_cost": float(preset["tail_cost"]),
+            "multiway_pmi": 0.0,
+            "diversity": EVO_DIVERSITY_WEIGHT,
         },
-        tokenizer_type=evo_tokenizer_type,
+        cvar_k=int(preset["cvar_k"]),
+        ngram_per_language_fraction=float(preset["ngram_per_language_fraction"]),
+        tokenizer_type="pathpiece",
         enabled_mutations={
             "replace_unused": True,
             "random_ngram": True,
+            "adjust_costs": True,
         },
-        mutation_count=evo_mutation_count,
+        mutation_count=mutation_count,
         parallel_bpe_init=True,
-        ngram_max_length=evo_ngram_max_length,
-        ngram_top_k=evo_ngram_top_k,
-        num_bpe_individuals=evo_num_bpe_individuals,
-        num_random_ngram_individuals=evo_num_random_ngram_individuals,
-        parity_bpe_files=None,
+        num_bpe_individuals=num_bpe_individuals,
+        num_random_ngram_individuals=0,
+        parity_bpe_files=parity_bpe_files,
+        max_pretokens_per_file=EVO_MAX_PRETOKENS_PER_FILE,
         experiment_dir=str(output_dir),
     )
 
@@ -370,47 +437,20 @@ def train_parity_aware_bpe(
     trainer.train_from_iterator(tokenizer, train_iterators, ratio=ratios)
 
 
-def add_hf_metadata(
-    tokenizer: Tokenizer,
+def write_metadata(
     output_dir: Path,
     *,
     corpus_path: Path,
     tokenizer_type: str,
     target_vocab_size: int,
-    seed: int,
-    max_bytes: int | None,
-    max_lines: int | None,
-    ratios_path: Path | None = None,
-) -> None:
-    config = {
-        "tokenizer_class": tokenizer_type,
-        "target_vocab_size": target_vocab_size,
-        "actual_vocab_size": tokenizer.get_vocab_size(),
-        "corpus": str(corpus_path),
-        "ratios_file": str(ratios_path) if ratios_path else None,
-        "max_bytes": max_bytes,
-        "max_lines": max_lines,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "seed": seed,
-    }
-    (output_dir / "tokenizer_config.json").write_text(
-        json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-
-
-def add_evolutionary_metadata(
-    output_dir: Path,
-    *,
-    corpus_path: Path,
-    target_vocab_size: int,
     actual_vocab_size: int,
     seed: int,
     max_bytes: int | None,
     max_lines: int | None,
-    evolutionary_config: dict[str, int | float | str | None],
+    extra: dict[str, object] | None = None,
 ) -> None:
-    config = {
-        "tokenizer_class": "evolutionary",
+    config: dict[str, object] = {
+        "tokenizer_class": tokenizer_type,
         "target_vocab_size": target_vocab_size,
         "actual_vocab_size": actual_vocab_size,
         "corpus": str(corpus_path),
@@ -418,8 +458,9 @@ def add_evolutionary_metadata(
         "max_lines": max_lines,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "seed": seed,
-        "evolutionary": evolutionary_config,
     }
+    if extra:
+        config.update(extra)
     (output_dir / "tokenizer_config.json").write_text(
         json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -431,12 +472,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--corpus", type=Path, required=True, help="Input .tsv corpus file.")
     parser.add_argument(
-        "--ratios",
-        type=Path,
-        default=None,
-        help="Path to .ratios.json mapping language codes to proportions (required for parity_aware_bpe; ignored by bpe/wordpiece).",
-    )
-    parser.add_argument(
         "--tokenizer-type",
         choices=["bpe", "wordpiece", "parity_aware_bpe", "evolutionary"],
         default="bpe",
@@ -447,7 +482,31 @@ def parse_args() -> argparse.Namespace:
         "--output-prefix",
         type=Path,
         default=DEFAULT_OUTPUT_PREFIX,
-        help="Output prefix (<output-prefix>.<tokenizer-type>.<vocab-size>).",
+        help="Output prefix (<output-prefix>.<tokenizer-type>[.<evo-config>].<vocab-size>).",
+    )
+    parser.add_argument(
+        "--ratios",
+        type=Path,
+        default=None,
+        help="Path to .ratios.json mapping language codes to proportions (required for parity_aware_bpe).",
+    )
+    parser.add_argument(
+        "--evo-config",
+        choices=list(EVOLUTIONARY_PRESETS.keys()),
+        default="q50_t20_p35",
+        help="Evolutionary frontier hyperparameter preset (used when --tokenizer-type=evolutionary).",
+    )
+    parser.add_argument(
+        "--parity-bpe-seed",
+        type=Path,
+        default=None,
+        help="Optional path to parity_aware_bpe tokenizer.json or vocabulary.json to seed 1 individual.",
+    )
+    parser.add_argument(
+        "--evolutionary-submodule-dir",
+        type=Path,
+        default=Path("evolutionary-tokenizer"),
+        help="Path to the evolutionary-tokenizer submodule.",
     )
     parser.add_argument("--min-frequency", type=int, default=2, help="Minimum token frequency.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
@@ -456,51 +515,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-bytes", type=int, default=None, help="Optional max UTF-8 bytes to read.")
     parser.add_argument("--max-lines", type=int, default=None, help="Optional max lines to read.")
 
-    # Evolutionary tokenizer options
-    parser.add_argument(
-        "--evolutionary-submodule-dir",
-        type=Path,
-        default=Path("evolutionary-tokenizer"),
-        help="Path to the evolutionary-tokenizer submodule.",
-    )
-    parser.add_argument(
-        "--evolutionary-tokenizer-type",
-        choices=["greedy", "pathpiece"],
-        default="pathpiece",
-        help="Evolutionary tokenizer backend.",
-    )
-    parser.add_argument("--evolutionary-generations", type=int, default=20, help="Evolution generations.")
-    parser.add_argument("--evolutionary-population-size", type=int, default=120, help="Evolution population size.")
-    parser.add_argument("--evolutionary-elite-size", type=int, default=20, help="Elite individuals per generation.")
-    parser.add_argument("--evolutionary-mutation-rate", type=float, default=0.7, help="Mutation rate.")
-    parser.add_argument("--evolutionary-crossover-rate", type=float, default=0.7, help="Crossover rate.")
-    parser.add_argument("--evolutionary-mutation-count", type=int, default=10, help="Tokens mutated per mutation step.")
-    parser.add_argument("--evolutionary-ngram-max-length", type=int, default=12, help="Maximum n-gram length.")
-    parser.add_argument("--evolutionary-ngram-top-k", type=int, default=300_000, help="Top-k n-grams retained in candidate pool.")
-    parser.add_argument(
-        "--evolutionary-num-bpe-individuals",
-        type=int,
-        default=None,
-        help="Optional fixed number of BPE-initialized individuals.",
-    )
-    parser.add_argument(
-        "--evolutionary-num-random-ngram-individuals",
-        type=int,
-        default=0,
-        help="Number of random n-gram-initialized individuals.",
-    )
-    parser.add_argument("--evolutionary-weight-compression", type=float, default=1.0, help="Fitness weight: compression.")
-    parser.add_argument("--evolutionary-weight-unk-penalty", type=float, default=0.0, help="Fitness weight: unknown-token penalty.")
-    parser.add_argument("--evolutionary-weight-token-usage", type=float, default=0.0, help="Fitness weight: token usage.")
-    parser.add_argument(
-        "--evolutionary-weight-cross-lingual-consistency",
-        type=float,
-        default=10.0,
-        help="Fitness weight: cross-lingual consistency.",
-    )
-    parser.add_argument("--evolutionary-weight-diversity", type=float, default=5.0, help="Fitness weight: diversity.")
     args = parser.parse_args()
-
     if args.tokenizer_type == "parity_aware_bpe" and args.ratios is None:
         parser.error("--ratios is required when --tokenizer-type=parity_aware_bpe.")
     return args
@@ -514,16 +529,53 @@ def main() -> int:
     if args.vocab_size <= 0:
         raise ValueError("--vocab-size must be positive.")
 
-    output_dir = Path(f"{args.output_prefix}.{args.tokenizer_type}.{args.vocab_size}").resolve()
+    tokenizer_type = args.tokenizer_type
+    if tokenizer_type == "evolutionary":
+        output_dir = Path(f"{args.output_prefix}.evolutionary.{args.evo_config}.{args.vocab_size}").resolve()
+    else:
+        output_dir = Path(f"{args.output_prefix}.{tokenizer_type}.{args.vocab_size}").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     special_tokens = list(dict.fromkeys(args.special_tokens))
-    tokenizer_type = args.tokenizer_type
     ratios_path = args.ratios.resolve() if args.ratios else None
 
     logger.info("Training %s tokenizer (vocab_size=%d, max_bytes=%s)", tokenizer_type, args.vocab_size, args.max_bytes)
-    if ratios_path is not None and tokenizer_type != "parity_aware_bpe":
-        logger.info("--ratios is ignored for --tokenizer-type=%s.", tokenizer_type)
+
+    if tokenizer_type == "evolutionary":
+        # Default to 4 GB cap if --max-bytes was not explicitly passed so evolutionary_corpora stays bounded
+        evo_max_bytes = args.max_bytes if args.max_bytes is not None else 4_000_000_000
+        actual_vocab_size = train_evolutionary(
+            corpus_path=corpus_path,
+            output_dir=output_dir,
+            vocab_size=args.vocab_size,
+            evo_config_name=args.evo_config,
+            max_lines=args.max_lines,
+            max_bytes=evo_max_bytes,
+            submodule_dir=args.evolutionary_submodule_dir.resolve(),
+            parity_bpe_seed_path=args.parity_bpe_seed.resolve() if args.parity_bpe_seed else None,
+        )
+        write_metadata(
+            output_dir,
+            corpus_path=corpus_path,
+            tokenizer_type="evolutionary",
+            target_vocab_size=args.vocab_size,
+            actual_vocab_size=actual_vocab_size,
+            seed=args.seed,
+            max_bytes=evo_max_bytes,
+            max_lines=args.max_lines,
+            extra={
+                "evo_config": args.evo_config,
+                "evo_preset_params": EVOLUTIONARY_PRESETS[args.evo_config],
+                "generations": EVO_GENERATIONS,
+                "population_size": EVO_POPULATION_SIZE,
+                "elite_size": EVO_ELITE_SIZE,
+                "mutation_count": max(1, args.vocab_size // 400),
+                "max_pretokens_per_file": EVO_MAX_PRETOKENS_PER_FILE,
+            },
+        )
+        logger.info("Saved evolutionary tokenizer (%s) under: %s", args.evo_config, output_dir)
+        logger.info("Target vocab size: %d | Actual vocab size: %d", args.vocab_size, actual_vocab_size)
+        return 0
 
     if tokenizer_type == "bpe":
         tokenizer = build_bytelevel_bpe()
@@ -545,77 +597,21 @@ def main() -> int:
             special_tokens, args.batch_size, args.max_lines, args.max_bytes,
             ratios_path=ratios_path,
         )
-    elif tokenizer_type == "evolutionary":
-        actual_vocab_size = train_evolutionary(
-            corpus_path=corpus_path,
-            output_dir=output_dir,
-            vocab_size=args.vocab_size,
-            max_lines=args.max_lines,
-            max_bytes=args.max_bytes,
-            submodule_dir=args.evolutionary_submodule_dir.resolve(),
-            evo_tokenizer_type=args.evolutionary_tokenizer_type,
-            evo_generations=args.evolutionary_generations,
-            evo_population_size=args.evolutionary_population_size,
-            evo_elite_size=args.evolutionary_elite_size,
-            evo_mutation_rate=args.evolutionary_mutation_rate,
-            evo_crossover_rate=args.evolutionary_crossover_rate,
-            evo_mutation_count=args.evolutionary_mutation_count,
-            evo_ngram_max_length=args.evolutionary_ngram_max_length,
-            evo_ngram_top_k=args.evolutionary_ngram_top_k,
-            evo_num_bpe_individuals=args.evolutionary_num_bpe_individuals,
-            evo_num_random_ngram_individuals=args.evolutionary_num_random_ngram_individuals,
-            evo_weight_compression=args.evolutionary_weight_compression,
-            evo_weight_unk_penalty=args.evolutionary_weight_unk_penalty,
-            evo_weight_token_usage=args.evolutionary_weight_token_usage,
-            evo_weight_cross_lingual_consistency=args.evolutionary_weight_cross_lingual_consistency,
-            evo_weight_diversity=args.evolutionary_weight_diversity,
-        )
-        add_evolutionary_metadata(
-            output_dir,
-            corpus_path=corpus_path,
-            target_vocab_size=args.vocab_size,
-            actual_vocab_size=actual_vocab_size,
-            seed=args.seed,
-            max_bytes=args.max_bytes,
-            max_lines=args.max_lines,
-            evolutionary_config={
-                "submodule_dir": str(args.evolutionary_submodule_dir.resolve()),
-                "tokenizer_type": args.evolutionary_tokenizer_type,
-                "generations": args.evolutionary_generations,
-                "population_size": args.evolutionary_population_size,
-                "elite_size": args.evolutionary_elite_size,
-                "mutation_rate": args.evolutionary_mutation_rate,
-                "crossover_rate": args.evolutionary_crossover_rate,
-                "mutation_count": args.evolutionary_mutation_count,
-                "ngram_max_length": args.evolutionary_ngram_max_length,
-                "ngram_top_k": args.evolutionary_ngram_top_k,
-                "num_bpe_individuals": args.evolutionary_num_bpe_individuals,
-                "num_random_ngram_individuals": args.evolutionary_num_random_ngram_individuals,
-                "weight_compression": args.evolutionary_weight_compression,
-                "weight_unk_penalty": args.evolutionary_weight_unk_penalty,
-                "weight_token_usage": args.evolutionary_weight_token_usage,
-                "weight_cross_lingual_consistency": args.evolutionary_weight_cross_lingual_consistency,
-                "weight_diversity": args.evolutionary_weight_diversity,
-            },
-        )
-        logger.info("Saved evolutionary tokenizer artifacts under: %s", output_dir)
-        logger.info("Target vocab size: %d | Actual vocab size: %d", args.vocab_size, actual_vocab_size)
-        return 0
     else:
         raise ValueError(f"Unsupported tokenizer type: {tokenizer_type}")
 
     tokenizer_path = output_dir / "tokenizer.json"
     tokenizer.save(str(tokenizer_path))
-    add_hf_metadata(
-        tokenizer,
+    write_metadata(
         output_dir,
         corpus_path=corpus_path,
         tokenizer_type=tokenizer_type,
         target_vocab_size=args.vocab_size,
+        actual_vocab_size=tokenizer.get_vocab_size(),
         seed=args.seed,
         max_bytes=args.max_bytes,
         max_lines=args.max_lines,
-        ratios_path=ratios_path if tokenizer_type == "parity_aware_bpe" else None,
+        extra={"ratios_file": str(ratios_path) if ratios_path else None},
     )
 
     logger.info("Saved tokenizer: %s", tokenizer_path)
