@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import sys
 from collections.abc import Iterator
@@ -43,7 +44,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_OUTPUT_PREFIX = Path("data/tokenizers/tokenizer")
 DEFAULT_SPECIAL_TOKENS = ["<unk>", "<pad>", "<bos>", "<eos>", "<mask>"]
 MAX_DOC_CHARS = 50_000
-DEFAULT_EVO_MAX_BYTES = 4_000_000_000  # 4 GB cap to avoid writing 50 GB of per-language files
+DEFAULT_EVO_MAX_BYTES_PER_LANG = 50_000_000  # 50 MB per language (~2.5 GB total across 49 languages)
+READY_MARKER_NAME = ".ready.json"
 
 # Pareto-optimal configurations adapted from the evolutionary-tokenizer benchmark frontier.
 # compression=1.0 anchors the scale; parity terms express the trade-off against compression.
@@ -182,39 +184,12 @@ def slugify_language(language: str) -> str:
     return value or "unknown"
 
 
-def prepare_evolutionary_corpora(
-    corpus_path: Path,
+def _pair_with_flores(
+    language_files: dict[str, Path],
     flores_dir: Path,
-    output_dir: Path,
-    *,
-    max_lines: int | None,
-    max_bytes: int | None,
+    corpus_path: Path,
 ) -> tuple[list[Path], list[Path], list[Path]]:
-    """Extract per-language TSV text files and pair each with its FLORES-200 dev/devtest files."""
-    if not flores_dir.exists():
-        raise FileNotFoundError(f"FLORES-200 directory not found: {flores_dir}")
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    handles: dict[str, object] = {}
-    language_files: dict[str, Path] = {}
-
-    try:
-        for lang, text in iter_tsv_records(corpus_path, max_lines=max_lines, max_bytes=max_bytes):
-            lang_key = slugify_language(lang)
-            if lang_key not in handles:
-                lang_path = output_dir / f"{lang_key}.txt"
-                language_files[lang_key] = lang_path
-                handles[lang_key] = lang_path.open("w", encoding="utf-8")
-            handle = handles[lang_key]
-            handle.write(text)
-            handle.write("\n")
-    finally:
-        for handle in handles.values():
-            handle.close()
-
-    if not language_files:
-        raise ValueError("No language data found in corpus for evolutionary training.")
-
+    """Pair extracted per-language files with matching FLORES-200 dev and devtest files."""
     mono_files: list[Path] = []
     dev_files: list[Path] = []
     devtest_files: list[Path] = []
@@ -244,7 +219,6 @@ def prepare_evolutionary_corpora(
             f"Need at least 2 languages matched between {corpus_path} and {flores_dir}, found {len(mono_files)}."
         )
 
-    # Only pass test_corpus_files if every matched language has a devtest file
     if len(devtest_files) != len(mono_files):
         logger.warning(
             "Only %d/%d languages have <lang>.devtest.txt; skipping final devtest evaluation.",
@@ -254,6 +228,111 @@ def prepare_evolutionary_corpora(
         devtest_files = []
 
     return mono_files, dev_files, devtest_files
+
+
+def prepare_evolutionary_corpora(
+    corpus_path: Path,
+    flores_dir: Path,
+    corpora_dir: Path,
+    *,
+    max_lines: int | None,
+    max_bytes: int | None,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Extract per-language TSV text files (reusing them if already built) and pair with FLORES-200."""
+    if not flores_dir.exists():
+        raise FileNotFoundError(f"FLORES-200 directory not found: {flores_dir}")
+
+    corpora_dir.mkdir(parents=True, exist_ok=True)
+    marker_path = corpora_dir / READY_MARKER_NAME
+
+    if marker_path.is_file():
+        existing_files = {p.stem: p for p in sorted(corpora_dir.glob("*.txt"))}
+        if existing_files:
+            logger.info(
+                "Reusing %d existing per-language corpus files from %s",
+                len(existing_files),
+                corpora_dir,
+            )
+            return _pair_with_flores(existing_files, flores_dir, corpus_path)
+
+    available_flores = {p.name[:-8] for p in flores_dir.glob("*.dev.txt")}
+    pid = os.getpid()
+    handles: dict[str, object] = {}
+    tmp_files: dict[str, Path] = {}
+    lang_bytes: dict[str, int] = {}
+    skipped_unmatched: set[str] = set()
+
+    logger.info(
+        "Extracting per-language corpora into %s (max_bytes_per_lang=%s, max_bytes=%s, max_lines=%s)",
+        corpora_dir,
+        DEFAULT_EVO_MAX_BYTES_PER_LANG,
+        max_bytes,
+        max_lines,
+    )
+
+    try:
+        for lang, text in iter_tsv_records(corpus_path, max_lines=max_lines, max_bytes=max_bytes):
+            lang_key = slugify_language(lang)
+            if lang_key not in available_flores:
+                skipped_unmatched.add(lang_key)
+                continue
+
+            current_bytes = lang_bytes.get(lang_key, 0)
+            if current_bytes >= DEFAULT_EVO_MAX_BYTES_PER_LANG:
+                if len(lang_bytes) == len(available_flores) and all(
+                    b >= DEFAULT_EVO_MAX_BYTES_PER_LANG for b in lang_bytes.values()
+                ):
+                    logger.info(
+                        "All %d matched languages reached DEFAULT_EVO_MAX_BYTES_PER_LANG; stopping TSV scan early.",
+                        len(lang_bytes),
+                    )
+                    break
+                continue
+
+            if lang_key not in handles:
+                tmp_path = corpora_dir / f".{lang_key}.{pid}.tmp"
+                tmp_files[lang_key] = tmp_path
+                handles[lang_key] = tmp_path.open("w", encoding="utf-8")
+
+            handle = handles[lang_key]
+            handle.write(text)
+            handle.write("\n")
+            lang_bytes[lang_key] = current_bytes + len(text.encode("utf-8")) + 1
+    finally:
+        for handle in handles.values():
+            handle.close()
+
+    if not tmp_files:
+        raise ValueError("No language data found in corpus for evolutionary training.")
+
+    language_files: dict[str, Path] = {}
+    for lang_key, tmp_path in tmp_files.items():
+        final_path = corpora_dir / f"{lang_key}.txt"
+        os.replace(tmp_path, final_path)
+        language_files[lang_key] = final_path
+
+    if skipped_unmatched:
+        logger.warning(
+            "Skipped %d TSV language(s) without matching <lang>.dev.txt in %s: %s",
+            len(skipped_unmatched),
+            flores_dir,
+            ", ".join(sorted(skipped_unmatched)),
+        )
+
+    marker_payload = {
+        "corpus": str(corpus_path),
+        "flores_dir": str(flores_dir),
+        "max_lines": max_lines,
+        "max_bytes": max_bytes,
+        "max_bytes_per_lang": DEFAULT_EVO_MAX_BYTES_PER_LANG,
+        "languages": {k: lang_bytes[k] for k in sorted(lang_bytes)},
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp_marker = corpora_dir / f".ready.{pid}.tmp"
+    tmp_marker.write_text(json.dumps(marker_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_marker, marker_path)
+
+    return _pair_with_flores(language_files, flores_dir, corpus_path)
 
 
 def prepare_parity_bpe_seed(seed_path: Path, output_dir: Path, special_tokens: list[str]) -> Path:
@@ -286,6 +365,7 @@ def train_evolutionary(
     corpus_path: Path,
     flores_dir: Path,
     output_dir: Path,
+    corpora_dir: Path,
     target_vocab_size: int,
     evo_config_name: str,
     parity_bpe_seed: Path | None,
@@ -309,15 +389,13 @@ def train_evolutionary(
         ) from exc
 
     preset = EVO_CONFIGS[evo_config_name]
-    effective_max_bytes = max_bytes if max_bytes is not None else DEFAULT_EVO_MAX_BYTES
 
-    corpora_dir = output_dir / "evolutionary_corpora"
     mono_files, dev_files, devtest_files = prepare_evolutionary_corpora(
         corpus_path,
         flores_dir,
         corpora_dir,
         max_lines=max_lines,
-        max_bytes=effective_max_bytes,
+        max_bytes=max_bytes,
     )
     logger.info(
         "Prepared %d paired languages (TSV mono + FLORES dev) for evolutionary training",
@@ -529,6 +607,7 @@ def add_evolutionary_metadata(
     *,
     corpus_path: Path,
     flores_dir: Path,
+    corpora_dir: Path,
     target_vocab_size: int,
     actual_vocab_size: int,
     evo_config_name: str,
@@ -545,8 +624,10 @@ def add_evolutionary_metadata(
         "actual_vocab_size": actual_vocab_size,
         "corpus": str(corpus_path),
         "flores_dir": str(flores_dir),
+        "evo_corpora_dir": str(corpora_dir),
         "parity_bpe_seed": str(parity_bpe_seed) if parity_bpe_seed else None,
-        "max_bytes": max_bytes if max_bytes is not None else DEFAULT_EVO_MAX_BYTES,
+        "max_bytes": max_bytes,
+        "max_bytes_per_lang": DEFAULT_EVO_MAX_BYTES_PER_LANG,
         "max_lines": max_lines,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "seed": seed,
@@ -584,7 +665,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument("--special-tokens", nargs="*", default=DEFAULT_SPECIAL_TOKENS, help="Special tokens.")
     parser.add_argument("--batch-size", type=int, default=10_000, help="Lines yielded per batch.")
-    parser.add_argument("--max-bytes", type=int, default=None, help="Optional max UTF-8 bytes to read.")
+    parser.add_argument("--max-bytes", type=int, default=None, help="Optional max UTF-8 bytes to read globally.")
     parser.add_argument("--max-lines", type=int, default=None, help="Optional max lines to read.")
 
     # Evolutionary tokenizer options
@@ -599,6 +680,17 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("data/flores"),
         help="Directory containing line-aligned <lang>.dev.txt and <lang>.devtest.txt files.",
+    )
+    parser.add_argument(
+        "--evo-corpora-dir",
+        type=Path,
+        default=None,
+        help="Shared directory for extracted per-language .txt corpora (default: <output-prefix-dir>/evolutionary_corpora).",
+    )
+    parser.add_argument(
+        "--prepare-evo-corpora-only",
+        action="store_true",
+        help="Extract per-language corpora into --evo-corpora-dir and exit without training.",
     )
     parser.add_argument(
         "--parity-bpe-seed",
@@ -630,6 +722,21 @@ def main() -> int:
     special_tokens = list(dict.fromkeys(args.special_tokens))
     tokenizer_type = args.tokenizer_type
     ratios_path = args.ratios.resolve() if args.ratios else None
+
+    default_corpora_dir = args.output_prefix.resolve().parent / "evolutionary_corpora"
+    corpora_dir = args.evo_corpora_dir.resolve() if args.evo_corpora_dir else default_corpora_dir
+
+    if args.prepare_evo_corpora_only:
+        flores_dir = args.flores_dir.resolve()
+        mono_files, _, _ = prepare_evolutionary_corpora(
+            corpus_path,
+            flores_dir,
+            corpora_dir,
+            max_lines=args.max_lines,
+            max_bytes=args.max_bytes,
+        )
+        logger.info("Per-language corpora ready (%d languages) at: %s", len(mono_files), corpora_dir)
+        return 0
 
     if tokenizer_type == "evolutionary":
         output_dir = Path(f"{args.output_prefix}.evolutionary.{args.evo_config}.{args.vocab_size}").resolve()
@@ -668,6 +775,7 @@ def main() -> int:
             corpus_path=corpus_path,
             flores_dir=flores_dir,
             output_dir=output_dir,
+            corpora_dir=corpora_dir,
             target_vocab_size=args.vocab_size,
             evo_config_name=args.evo_config,
             parity_bpe_seed=seed_path,
@@ -680,6 +788,7 @@ def main() -> int:
             output_dir,
             corpus_path=corpus_path,
             flores_dir=flores_dir,
+            corpora_dir=corpora_dir,
             target_vocab_size=args.vocab_size,
             actual_vocab_size=actual_vocab_size,
             evo_config_name=args.evo_config,
