@@ -4,12 +4,12 @@
 Supported tokenizer families:
 - bpe: standard byte-level BPE
 - wordpiece: byte-level WordPiece tokenizer
-- parity_aware_bpe: byte-level Parity-Aware BPE (using ParityBpeTrainer and --ratios JSON)
-- evolutionary: evolutionary PathPiece tokenizer (UFAL evolutionary-tokenizer submodule)
-  using named frontier presets (--evo-config): c1.0_p0, c1.0_p2, c1.0_p5, t20_p0, q50_t20_p35
+- parity_aware_bpe: byte-level Parity-Aware BPE (using native ParityBpeTrainer and --ratios JSON)
+- evolutionary: evolutionary PathPiece tokenizer (UFAL evolutionary-tokenizer submodule + FLORES-200)
 
-Default save location:
-    data/tokenizers/tokenizer.<tokenizer_type>[.<evo_config>].<vocab_size>
+Default save locations:
+    data/tokenizers/tokenizer.<tokenizer_type>.<vocab_size>
+    data/tokenizers/tokenizer.evolutionary.<evo_config>.<vocab_size>
 """
 from __future__ import annotations
 
@@ -43,9 +43,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_OUTPUT_PREFIX = Path("data/tokenizers/tokenizer")
 DEFAULT_SPECIAL_TOKENS = ["<unk>", "<pad>", "<bos>", "<eos>", "<mask>"]
 MAX_DOC_CHARS = 50_000
+DEFAULT_EVO_MAX_BYTES = 4_000_000_000  # 4 GB cap to avoid writing 50 GB of per-language files
 
-# Pareto-optimal evolutionary presets derived from the preliminary analysis
-EVOLUTIONARY_PRESETS: dict[str, dict[str, float | int]] = {
+# Pareto-optimal configurations adapted from the evolutionary-tokenizer benchmark frontier.
+# compression=1.0 anchors the scale; parity terms express the trade-off against compression.
+EVO_CONFIGS: dict[str, dict[str, float | int]] = {
     "c1.0_p0": {
         "compression": 1.0,
         "cross_lingual_consistency": 0.0,
@@ -74,6 +76,13 @@ EVOLUTIONARY_PRESETS: dict[str, dict[str, float | int]] = {
         "cvar_k": 10,
         "ngram_per_language_fraction": 0.5,
     },
+    "t20_p18": {
+        "compression": 1.0,
+        "cross_lingual_consistency": 18.0,
+        "tail_cost": 20.0,
+        "cvar_k": 10,
+        "ngram_per_language_fraction": 0.5,
+    },
     "q50_t20_p35": {
         "compression": 1.0,
         "cross_lingual_consistency": 35.0,
@@ -82,15 +91,6 @@ EVOLUTIONARY_PRESETS: dict[str, dict[str, float | int]] = {
         "ngram_per_language_fraction": 0.5,
     },
 }
-
-# Fixed structural settings shared across all evolutionary presets
-EVO_GENERATIONS = 200
-EVO_POPULATION_SIZE = 100
-EVO_ELITE_SIZE = 20
-EVO_MUTATION_RATE = 0.7
-EVO_CROSSOVER_RATE = 0.7
-EVO_DIVERSITY_WEIGHT = 0.1
-EVO_MAX_PRETOKENS_PER_FILE = 500_000
 
 
 def iter_tsv_records(
@@ -182,14 +182,18 @@ def slugify_language(language: str) -> str:
     return value or "unknown"
 
 
-def prepare_evolutionary_language_files(
+def prepare_evolutionary_corpora(
     corpus_path: Path,
+    flores_dir: Path,
     output_dir: Path,
     *,
     max_lines: int | None,
     max_bytes: int | None,
-) -> list[Path]:
-    """Write one UTF-8 text file per language from TSV rows for evolutionary training."""
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Extract per-language TSV text files and pair each with its FLORES-200 dev/devtest files."""
+    if not flores_dir.exists():
+        raise FileNotFoundError(f"FLORES-200 directory not found: {flores_dir}")
+
     output_dir.mkdir(parents=True, exist_ok=True)
     handles: dict[str, object] = {}
     language_files: dict[str, Path] = {}
@@ -208,50 +212,91 @@ def prepare_evolutionary_language_files(
         for handle in handles.values():
             handle.close()
 
-    files = sorted(language_files.values())
-    if not files:
+    if not language_files:
         raise ValueError("No language data found in corpus for evolutionary training.")
-    return files
+
+    mono_files: list[Path] = []
+    dev_files: list[Path] = []
+    devtest_files: list[Path] = []
+    skipped_langs: list[str] = []
+
+    for lang_key in sorted(language_files.keys()):
+        dev_path = flores_dir / f"{lang_key}.dev.txt"
+        devtest_path = flores_dir / f"{lang_key}.devtest.txt"
+        if not dev_path.is_file():
+            skipped_langs.append(lang_key)
+            continue
+        mono_files.append(language_files[lang_key])
+        dev_files.append(dev_path)
+        if devtest_path.is_file():
+            devtest_files.append(devtest_path)
+
+    if skipped_langs:
+        logger.warning(
+            "Skipped %d TSV language(s) without matching <lang>.dev.txt in %s: %s",
+            len(skipped_langs),
+            flores_dir,
+            ", ".join(skipped_langs),
+        )
+
+    if len(mono_files) < 2:
+        raise ValueError(
+            f"Need at least 2 languages matched between {corpus_path} and {flores_dir}, found {len(mono_files)}."
+        )
+
+    # Only pass test_corpus_files if every matched language has a devtest file
+    if len(devtest_files) != len(mono_files):
+        logger.warning(
+            "Only %d/%d languages have <lang>.devtest.txt; skipping final devtest evaluation.",
+            len(devtest_files),
+            len(mono_files),
+        )
+        devtest_files = []
+
+    return mono_files, dev_files, devtest_files
 
 
-def resolve_parity_bpe_seed(parity_bpe_path: Path | None, output_dir: Path) -> list[str] | None:
-    """Accept either a vocabulary.json or a HuggingFace tokenizer.json and return [vocabulary.json]."""
-    if parity_bpe_path is None:
-        return None
-    if not parity_bpe_path.exists():
-        raise FileNotFoundError(f"Parity-aware BPE seed file not found: {parity_bpe_path}")
+def prepare_parity_bpe_seed(seed_path: Path, output_dir: Path, special_tokens: list[str]) -> Path:
+    """Convert a HuggingFace tokenizer.json or vocabulary.json into a clean seed vocabulary.json."""
+    if not seed_path.is_file():
+        raise FileNotFoundError(f"Parity-aware BPE seed file not found: {seed_path}")
 
-    data = json.loads(parity_bpe_path.read_text(encoding="utf-8"))
-    if isinstance(data, dict) and isinstance(data.get("vocabulary"), list):
-        return [str(parity_bpe_path)]
+    data = json.loads(seed_path.read_text(encoding="utf-8"))
+    if isinstance(data.get("model"), dict) and "vocab" in data["model"]:
+        raw_vocab = set(data["model"]["vocab"].keys())
+    elif "vocabulary" in data and isinstance(data["vocabulary"], list):
+        raw_vocab = set(data["vocabulary"])
+    else:
+        raise ValueError(f"Unsupported seed format in {seed_path}; expected tokenizer.json or vocabulary.json")
 
-    # Convert HF tokenizer.json -> vocabulary.json for seeding the evolutionary population
-    tok = Tokenizer.from_file(str(parity_bpe_path))
-    vocab_out = output_dir / "parity_bpe_seed_vocabulary.json"
-    vocab_out.write_text(
-        json.dumps({"vocabulary": sorted(tok.get_vocab().keys())}, ensure_ascii=False),
+    special_set = set(special_tokens) | {"<UNK>"}
+    cleaned_vocab = sorted(tok for tok in raw_vocab if tok not in special_set)
+
+    clean_seed_path = output_dir / "parity_bpe_seed_clean.json"
+    clean_seed_path.write_text(
+        json.dumps({"vocabulary": cleaned_vocab}, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    logger.info("Exported parity-aware BPE seed vocabulary to %s", vocab_out)
-    return [str(vocab_out)]
+    logger.info("Prepared clean parity-aware BPE seed (%d tokens) at %s", len(cleaned_vocab), clean_seed_path)
+    return clean_seed_path
 
 
 def train_evolutionary(
     *,
     corpus_path: Path,
+    flores_dir: Path,
     output_dir: Path,
-    vocab_size: int,
+    target_vocab_size: int,
     evo_config_name: str,
+    parity_bpe_seed: Path | None,
     max_lines: int | None,
     max_bytes: int | None,
     submodule_dir: Path,
-    parity_bpe_seed_path: Path | None,
+    special_tokens: list[str],
 ) -> int:
-    """Train the UFAL evolutionary PathPiece tokenizer using one of the frontier presets."""
+    """Train the UFAL evolutionary PathPiece tokenizer and return resulting vocabulary size."""
     if not submodule_dir.exists():
-        raise FileNotFoundError(
-            f"Evolutionary tokenizer submodule directory not found: {submodule_dir}"
-        )
+        raise FileNotFoundError(f"Evolutionary tokenizer submodule directory not found: {submodule_dir}")
 
     if str(submodule_dir) not in sys.path:
         sys.path.insert(0, str(submodule_dir))
@@ -263,46 +308,58 @@ def train_evolutionary(
             "Could not import evolutionary_training from the evolutionary-tokenizer submodule."
         ) from exc
 
-    preset = EVOLUTIONARY_PRESETS[evo_config_name]
-    parity_bpe_files = resolve_parity_bpe_seed(parity_bpe_seed_path, output_dir)
-    num_bpe_individuals = (EVO_POPULATION_SIZE - 1) if parity_bpe_files else EVO_POPULATION_SIZE
-    mutation_count = max(1, vocab_size // 400)
+    preset = EVO_CONFIGS[evo_config_name]
+    effective_max_bytes = max_bytes if max_bytes is not None else DEFAULT_EVO_MAX_BYTES
 
     corpora_dir = output_dir / "evolutionary_corpora"
-    language_files = prepare_evolutionary_language_files(
+    mono_files, dev_files, devtest_files = prepare_evolutionary_corpora(
         corpus_path,
+        flores_dir,
         corpora_dir,
         max_lines=max_lines,
-        max_bytes=max_bytes,
+        max_bytes=effective_max_bytes,
     )
     logger.info(
-        "Prepared %d language files for evolutionary training (%s) at %s",
-        len(language_files),
-        evo_config_name,
-        corpora_dir,
+        "Prepared %d paired languages (TSV mono + FLORES dev) for evolutionary training",
+        len(mono_files),
     )
 
+    # EvolutionaryTrainer reserves 256 byte-level chars + <UNK> (257 tokens), whereas HF tokenizers
+    # reserve 5 special tokens (<unk>, <pad>, <bos>, <eos>, <mask>) inside target_vocab_size.
+    # Subtract 4 so adding <pad>, <bos>, <eos>, <mask> downstream yields exact target_vocab_size.
+    evo_vocab_size = target_vocab_size - 4
+    if evo_vocab_size <= 260:
+        raise ValueError(f"--vocab-size ({target_vocab_size}) is too small for byte-level evolutionary training.")
+
+    population_size = 100
+    parity_bpe_files: list[str] | None = None
+    num_bpe_individuals = population_size
+    if parity_bpe_seed is not None:
+        clean_seed = prepare_parity_bpe_seed(parity_bpe_seed, output_dir, special_tokens)
+        parity_bpe_files = [str(clean_seed)]
+        num_bpe_individuals = population_size - 1
+
+    mutation_count = max(1, evo_vocab_size // 400)
+
     train_evolutionary_tokenizer(
-        monolingual_data_files=[str(p) for p in language_files],
-        parallel_data_files=[str(p) for p in language_files],
-        vocab_size=vocab_size,
-        generations=EVO_GENERATIONS,
-        population_size=EVO_POPULATION_SIZE,
-        elite_size=EVO_ELITE_SIZE,
-        mutation_rate=EVO_MUTATION_RATE,
-        crossover_rate=EVO_CROSSOVER_RATE,
+        monolingual_data_files=[str(p) for p in mono_files],
+        parallel_data_files=[str(p) for p in dev_files],
+        vocab_size=evo_vocab_size,
+        generations=200,
+        population_size=population_size,
+        elite_size=20,
+        mutation_rate=0.7,
+        crossover_rate=0.7,
         fitness_weights={
             "compression": float(preset["compression"]),
             "unk_penalty": 0.0,
             "token_usage": 0.0,
             "cross_lingual_consistency": float(preset["cross_lingual_consistency"]),
             "tail_cost": float(preset["tail_cost"]),
-            "multiway_pmi": 0.0,
-            "diversity": EVO_DIVERSITY_WEIGHT,
+            "diversity": 0.1,
         },
-        cvar_k=int(preset["cvar_k"]),
-        ngram_per_language_fraction=float(preset["ngram_per_language_fraction"]),
         tokenizer_type="pathpiece",
+        test_corpus_files=[str(p) for p in devtest_files] if devtest_files else None,
         enabled_mutations={
             "replace_unused": True,
             "random_ngram": True,
@@ -310,18 +367,20 @@ def train_evolutionary(
         },
         mutation_count=mutation_count,
         parallel_bpe_init=True,
+        ngram_max_length=12,
+        ngram_top_k=300_000,
+        ngram_per_language_fraction=float(preset["ngram_per_language_fraction"]),
         num_bpe_individuals=num_bpe_individuals,
         num_random_ngram_individuals=0,
         parity_bpe_files=parity_bpe_files,
-        max_pretokens_per_file=EVO_MAX_PRETOKENS_PER_FILE,
         experiment_dir=str(output_dir),
+        max_pretokens_per_file=500_000,
+        cvar_k=int(preset["cvar_k"]),
     )
 
     vocabulary_path = output_dir / "vocabulary.json"
     if not vocabulary_path.exists():
-        raise FileNotFoundError(
-            f"Evolutionary training finished without vocabulary.json at {vocabulary_path}"
-        )
+        raise FileNotFoundError(f"Evolutionary training finished without vocabulary.json at {vocabulary_path}")
 
     data = json.loads(vocabulary_path.read_text(encoding="utf-8"))
     vocabulary = data.get("vocabulary", [])
@@ -437,30 +496,61 @@ def train_parity_aware_bpe(
     trainer.train_from_iterator(tokenizer, train_iterators, ratio=ratios)
 
 
-def write_metadata(
+def add_hf_metadata(
+    tokenizer: Tokenizer,
     output_dir: Path,
     *,
     corpus_path: Path,
     tokenizer_type: str,
     target_vocab_size: int,
-    actual_vocab_size: int,
     seed: int,
     max_bytes: int | None,
     max_lines: int | None,
-    extra: dict[str, object] | None = None,
+    ratios_path: Path | None = None,
 ) -> None:
-    config: dict[str, object] = {
+    config = {
         "tokenizer_class": tokenizer_type,
         "target_vocab_size": target_vocab_size,
-        "actual_vocab_size": actual_vocab_size,
+        "actual_vocab_size": tokenizer.get_vocab_size(),
         "corpus": str(corpus_path),
+        "ratios_file": str(ratios_path) if ratios_path else None,
         "max_bytes": max_bytes,
         "max_lines": max_lines,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "seed": seed,
     }
-    if extra:
-        config.update(extra)
+    (output_dir / "tokenizer_config.json").write_text(
+        json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def add_evolutionary_metadata(
+    output_dir: Path,
+    *,
+    corpus_path: Path,
+    flores_dir: Path,
+    target_vocab_size: int,
+    actual_vocab_size: int,
+    evo_config_name: str,
+    parity_bpe_seed: Path | None,
+    seed: int,
+    max_bytes: int | None,
+    max_lines: int | None,
+) -> None:
+    config = {
+        "tokenizer_class": "evolutionary",
+        "evo_config": evo_config_name,
+        "evo_preset": EVO_CONFIGS[evo_config_name],
+        "target_vocab_size": target_vocab_size,
+        "actual_vocab_size": actual_vocab_size,
+        "corpus": str(corpus_path),
+        "flores_dir": str(flores_dir),
+        "parity_bpe_seed": str(parity_bpe_seed) if parity_bpe_seed else None,
+        "max_bytes": max_bytes if max_bytes is not None else DEFAULT_EVO_MAX_BYTES,
+        "max_lines": max_lines,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "seed": seed,
+    }
     (output_dir / "tokenizer_config.json").write_text(
         json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -472,6 +562,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--corpus", type=Path, required=True, help="Input .tsv corpus file.")
     parser.add_argument(
+        "--ratios",
+        type=Path,
+        default=None,
+        help="Path to .ratios.json mapping language codes to proportions (required for parity_aware_bpe).",
+    )
+    parser.add_argument(
         "--tokenizer-type",
         choices=["bpe", "wordpiece", "parity_aware_bpe", "evolutionary"],
         default="bpe",
@@ -482,31 +578,7 @@ def parse_args() -> argparse.Namespace:
         "--output-prefix",
         type=Path,
         default=DEFAULT_OUTPUT_PREFIX,
-        help="Output prefix (<output-prefix>.<tokenizer-type>[.<evo-config>].<vocab-size>).",
-    )
-    parser.add_argument(
-        "--ratios",
-        type=Path,
-        default=None,
-        help="Path to .ratios.json mapping language codes to proportions (required for parity_aware_bpe).",
-    )
-    parser.add_argument(
-        "--evo-config",
-        choices=list(EVOLUTIONARY_PRESETS.keys()),
-        default="q50_t20_p35",
-        help="Evolutionary frontier hyperparameter preset (used when --tokenizer-type=evolutionary).",
-    )
-    parser.add_argument(
-        "--parity-bpe-seed",
-        type=Path,
-        default=None,
-        help="Optional path to parity_aware_bpe tokenizer.json or vocabulary.json to seed 1 individual.",
-    )
-    parser.add_argument(
-        "--evolutionary-submodule-dir",
-        type=Path,
-        default=Path("evolutionary-tokenizer"),
-        help="Path to the evolutionary-tokenizer submodule.",
+        help="Output prefix (<output-prefix>.<tokenizer-type>.<vocab-size>).",
     )
     parser.add_argument("--min-frequency", type=int, default=2, help="Minimum token frequency.")
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
@@ -515,7 +587,33 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-bytes", type=int, default=None, help="Optional max UTF-8 bytes to read.")
     parser.add_argument("--max-lines", type=int, default=None, help="Optional max lines to read.")
 
+    # Evolutionary tokenizer options
+    parser.add_argument(
+        "--evo-config",
+        choices=list(EVO_CONFIGS.keys()),
+        default="q50_t20_p35",
+        help="Pareto-optimal fitness preset for evolutionary training.",
+    )
+    parser.add_argument(
+        "--flores-dir",
+        type=Path,
+        default=Path("data/flores"),
+        help="Directory containing line-aligned <lang>.dev.txt and <lang>.devtest.txt files.",
+    )
+    parser.add_argument(
+        "--parity-bpe-seed",
+        type=Path,
+        default=None,
+        help="Optional path to a parity-aware BPE tokenizer.json or vocabulary.json to seed 1 individual.",
+    )
+    parser.add_argument(
+        "--evolutionary-submodule-dir",
+        type=Path,
+        default=Path("evolutionary-tokenizer"),
+        help="Path to the evolutionary-tokenizer submodule.",
+    )
     args = parser.parse_args()
+
     if args.tokenizer_type == "parity_aware_bpe" and args.ratios is None:
         parser.error("--ratios is required when --tokenizer-type=parity_aware_bpe.")
     return args
@@ -529,53 +627,19 @@ def main() -> int:
     if args.vocab_size <= 0:
         raise ValueError("--vocab-size must be positive.")
 
+    special_tokens = list(dict.fromkeys(args.special_tokens))
     tokenizer_type = args.tokenizer_type
+    ratios_path = args.ratios.resolve() if args.ratios else None
+
     if tokenizer_type == "evolutionary":
         output_dir = Path(f"{args.output_prefix}.evolutionary.{args.evo_config}.{args.vocab_size}").resolve()
     else:
         output_dir = Path(f"{args.output_prefix}.{tokenizer_type}.{args.vocab_size}").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    special_tokens = list(dict.fromkeys(args.special_tokens))
-    ratios_path = args.ratios.resolve() if args.ratios else None
-
     logger.info("Training %s tokenizer (vocab_size=%d, max_bytes=%s)", tokenizer_type, args.vocab_size, args.max_bytes)
-
-    if tokenizer_type == "evolutionary":
-        # Default to 4 GB cap if --max-bytes was not explicitly passed so evolutionary_corpora stays bounded
-        evo_max_bytes = args.max_bytes if args.max_bytes is not None else 4_000_000_000
-        actual_vocab_size = train_evolutionary(
-            corpus_path=corpus_path,
-            output_dir=output_dir,
-            vocab_size=args.vocab_size,
-            evo_config_name=args.evo_config,
-            max_lines=args.max_lines,
-            max_bytes=evo_max_bytes,
-            submodule_dir=args.evolutionary_submodule_dir.resolve(),
-            parity_bpe_seed_path=args.parity_bpe_seed.resolve() if args.parity_bpe_seed else None,
-        )
-        write_metadata(
-            output_dir,
-            corpus_path=corpus_path,
-            tokenizer_type="evolutionary",
-            target_vocab_size=args.vocab_size,
-            actual_vocab_size=actual_vocab_size,
-            seed=args.seed,
-            max_bytes=evo_max_bytes,
-            max_lines=args.max_lines,
-            extra={
-                "evo_config": args.evo_config,
-                "evo_preset_params": EVOLUTIONARY_PRESETS[args.evo_config],
-                "generations": EVO_GENERATIONS,
-                "population_size": EVO_POPULATION_SIZE,
-                "elite_size": EVO_ELITE_SIZE,
-                "mutation_count": max(1, args.vocab_size // 400),
-                "max_pretokens_per_file": EVO_MAX_PRETOKENS_PER_FILE,
-            },
-        )
-        logger.info("Saved evolutionary tokenizer (%s) under: %s", args.evo_config, output_dir)
-        logger.info("Target vocab size: %d | Actual vocab size: %d", args.vocab_size, actual_vocab_size)
-        return 0
+    if ratios_path is not None and tokenizer_type != "parity_aware_bpe":
+        logger.info("--ratios is ignored for --tokenizer-type=%s.", tokenizer_type)
 
     if tokenizer_type == "bpe":
         tokenizer = build_bytelevel_bpe()
@@ -597,21 +661,51 @@ def main() -> int:
             special_tokens, args.batch_size, args.max_lines, args.max_bytes,
             ratios_path=ratios_path,
         )
+    elif tokenizer_type == "evolutionary":
+        flores_dir = args.flores_dir.resolve()
+        seed_path = args.parity_bpe_seed.resolve() if args.parity_bpe_seed else None
+        actual_vocab_size = train_evolutionary(
+            corpus_path=corpus_path,
+            flores_dir=flores_dir,
+            output_dir=output_dir,
+            target_vocab_size=args.vocab_size,
+            evo_config_name=args.evo_config,
+            parity_bpe_seed=seed_path,
+            max_lines=args.max_lines,
+            max_bytes=args.max_bytes,
+            submodule_dir=args.evolutionary_submodule_dir.resolve(),
+            special_tokens=special_tokens,
+        )
+        add_evolutionary_metadata(
+            output_dir,
+            corpus_path=corpus_path,
+            flores_dir=flores_dir,
+            target_vocab_size=args.vocab_size,
+            actual_vocab_size=actual_vocab_size,
+            evo_config_name=args.evo_config,
+            parity_bpe_seed=seed_path,
+            seed=args.seed,
+            max_bytes=args.max_bytes,
+            max_lines=args.max_lines,
+        )
+        logger.info("Saved evolutionary tokenizer artifacts under: %s", output_dir)
+        logger.info("Target vocab size: %d | Actual vocab size (pre-special-tokens): %d", args.vocab_size, actual_vocab_size)
+        return 0
     else:
         raise ValueError(f"Unsupported tokenizer type: {tokenizer_type}")
 
     tokenizer_path = output_dir / "tokenizer.json"
     tokenizer.save(str(tokenizer_path))
-    write_metadata(
+    add_hf_metadata(
+        tokenizer,
         output_dir,
         corpus_path=corpus_path,
         tokenizer_type=tokenizer_type,
         target_vocab_size=args.vocab_size,
-        actual_vocab_size=tokenizer.get_vocab_size(),
         seed=args.seed,
         max_bytes=args.max_bytes,
         max_lines=args.max_lines,
-        extra={"ratios_file": str(ratios_path) if ratios_path else None},
+        ratios_path=ratios_path if tokenizer_type == "parity_aware_bpe" else None,
     )
 
     logger.info("Saved tokenizer: %s", tokenizer_path)
