@@ -1413,6 +1413,11 @@ def main(args):
             # Standard loss calculation
             loss = model(**batch, labels=labels).loss
 
+            # Workaround for handling NaN in loss in multilingual training
+            if not torch.isfinite(loss):
+                logger.warning(f"Non-finite train loss ({loss.item()}) at global_step {global_step}; zeroing micro-batch")
+                loss = torch.zeros_like(loss)
+
             # Stop activation tracking after forward pass
             if activation_tracker is not None and activation_tracker.is_tracking:
                 activation_tracker.stop_tracking()
@@ -1434,6 +1439,20 @@ def main(args):
                 continue
 
             # The below code is only executed during the update step
+
+            # Check for NaN/Inf gradients across all ranks before updating weights
+            has_nonfinite_grad = torch.tensor(
+                int(any(p.grad is not None and not torch.isfinite(p.grad).all() for p in trainable_params)),
+                device=device,
+            )
+            if not args.single_gpu:
+                dist.all_reduce(has_nonfinite_grad, op=dist.ReduceOp.MAX)
+
+            if has_nonfinite_grad.item() > 0:
+                logger.warning(f"Non-finite gradient detected before update_step {update_step + 1}; discarding batch")
+                optimizer.zero_grad()
+                micro_step = 0
+                continue
 
             # add grad clipping
             if args.grad_clipping != 0.0:

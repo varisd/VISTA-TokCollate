@@ -345,6 +345,11 @@ class IntLineIterableDataset(IterableDataset):
                                 f"This may indicate a tokenizer/data mismatch."
                             )
                         continue
+
+                # Skip sequences too short for next-token prediction (< 2 tokens) or all-pad / negative IDs
+                if len(token_ids) < 2 or min(token_ids) < 0 or all(t == 1 for t in token_ids):
+                    continue
+
                 if len(token_ids) > self.block_size:
                     token_ids = token_ids[:self.block_size]
                 yield {"input_ids": torch.tensor(token_ids, dtype=torch.long)}
