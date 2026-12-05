@@ -18,3 +18,7 @@ tokenizers>=0.23.2
 torch
 transformers
 wandb
+
+# submodule dependencies
+-r evolutionary-tokenizer/requirements.txt
+-r TokCollate/requirements.txt
