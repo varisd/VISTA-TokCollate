@@ -1,0 +1,440 @@
+import os
+from pathlib import Path
+
+configfile: "configs/snakemake_fineweb2_natural.yaml"
+
+VENV_ACTIVATE = config["venv_activate"]
+DATA_DIR = config["data_dir"]
+LOCAL_TMP_BASE = config["local_tmp_base"]
+LANGUAGES_FILE = config["languages_file"]
+FLORES_DIR = config["flores_dir"]
+EVO_CORPORA_DIR = config["evo_corpora_dir"]
+TOK_PREFIX = config["tokenizer_prefix"]
+PACKED_DIR = config["packed_dir"]
+CKPT_DIR = config["checkpoints_dir"]
+LOGS_DIR = config["logs_dir"]
+CORPUS_PREFIX = config["corpus_prefix"]
+
+VOCAB_SIZES = [str(v) for v in config["vocab_sizes"]]
+BASELINE_TOKENIZERS = config["baseline_tokenizers"]
+EVO_CONFIGS = config["evo_configs"]
+
+# Expand full list of tokenizer identifiers (e.g., "bpe", "parity_aware_bpe", "evolutionary.q50_t20_p35")
+ALL_TOKENIZER_IDS = list(BASELINE_TOKENIZERS) + [
+    f"evolutionary.{cfg}" for cfg in EVO_CONFIGS
+]
+
+
+# Helper to resolve the main output file produced by train_tokenizer.py
+def tokenizer_artifact(tokenizer_id: str, vocab_size: str) -> str:
+    if tokenizer_id.startswith("evolutionary."):
+        return f"{TOK_PREFIX}.{tokenizer_id}.{vocab_size}/vocabulary.json"
+    return f"{TOK_PREFIX}.{tokenizer_id}.{vocab_size}/tokenizer.json"
+
+
+# Helper to convert Slurm "D-HH:MM:SS" or "HH:MM:SS" into integer minutes for Snakemake's runtime resource
+def to_minutes(time_str: str) -> int:
+    days = 0
+    if "-" in time_str:
+        d_part, time_str = time_str.split("-", 1)
+        days = int(d_part)
+    parts = [int(x) for x in time_str.split(":")]
+    return days * 1440 + parts[0] * 60 + parts[1]
+
+
+# Ensure log directories exist before Slurm writes stdout/stderr
+os.makedirs(LOGS_DIR, exist_ok=True)
+
+
+# ==============================================================================
+# Top-level target rules (run full pipeline or specific stages)
+# ==============================================================================
+rule all:
+    input:
+        expand(
+            f"{CKPT_DIR}/350m_fineweb2_multi_{{tok}}_{{vocab}}/.done",
+            tok=ALL_TOKENIZER_IDS,
+            vocab=VOCAB_SIZES,
+        )
+
+
+rule all_baselines:
+    input:
+        expand(
+            f"{CKPT_DIR}/350m_fineweb2_multi_{{tok}}_{{vocab}}/.done",
+            tok=BASELINE_TOKENIZERS,
+            vocab=VOCAB_SIZES,
+        )
+
+
+rule all_tokenizers:
+    input:
+        [
+            tokenizer_artifact(tok, vocab)
+            for tok in ALL_TOKENIZER_IDS
+            for vocab in VOCAB_SIZES
+        ]
+
+
+rule all_packed:
+    input:
+        expand(
+            f"{PACKED_DIR}/{CORPUS_PREFIX}.llm.{{split}}.{{tok}}.{{vocab}}.txt",
+            split=["train", "valid"],
+            tok=ALL_TOKENIZER_IDS,
+            vocab=VOCAB_SIZES,
+        )
+
+
+# ==============================================================================
+# Stage 1: Download raw corpora and FLORES-200 evaluation sets
+# ==============================================================================
+rule download_fineweb2:
+    input:
+        langs=LANGUAGES_FILE,
+    output:
+        tok_tsv=f"{DATA_DIR}/{CORPUS_PREFIX}.tok.tsv",
+        llm_tsv=f"{DATA_DIR}/{CORPUS_PREFIX}.llm.tsv",
+        llm_ratios=f"{DATA_DIR}/{CORPUS_PREFIX}.llm.ratios.json",
+    params:
+        venv=VENV_ACTIVATE,
+        data_dir=DATA_DIR,
+        tok_bytes=config["tok_target_bytes"],
+        llm_bytes=config["llm_target_bytes"],
+        alpha=config["ratio_alpha"],
+    resources:
+        cpus_per_task=16,
+        mem_mb=102400,  # 100G
+        runtime=to_minutes("2:00:00"),
+        slurm_partition=config["slurm"]["cpu_partition"],
+    log:
+        out=f"{LOGS_DIR}/download_fineweb2.out",
+        err=f"{LOGS_DIR}/download_fineweb2.err",
+    shell:
+        """
+        set -euo pipefail
+        . "{params.venv}"
+        mkdir -p "{params.data_dir}"
+        LANG_LIST="$(cat "{input.langs}" | paste -sd ',' -),eng_Latn"
+
+        python scripts/download_fineweb2_mix.py \
+            --languages "$LANG_LIST" \
+            --target-bytes {params.tok_bytes} \
+            --natural-ratios \
+            --ratio-alpha {params.alpha} \
+            --output "{output.tok_tsv}"
+
+        python scripts/download_fineweb2_mix.py \
+            --languages "$LANG_LIST" \
+            --target-bytes {params.llm_bytes} \
+            --natural-ratios \
+            --ratio-alpha {params.alpha} \
+            --output "{output.llm_tsv}"
+        """
+
+
+rule download_flores:
+    input:
+        langs=LANGUAGES_FILE,
+    output:
+        sentinel=f"{FLORES_DIR}/.downloaded",
+    params:
+        venv=VENV_ACTIVATE,
+        flores_dir=FLORES_DIR,
+    resources:
+        cpus_per_task=4,
+        mem_mb=5120,  # 5G
+        runtime=to_minutes("2:00:00"),
+        slurm_partition=config["slurm"]["cpu_partition"],
+    log:
+        out=f"{LOGS_DIR}/download_flores.out",
+        err=f"{LOGS_DIR}/download_flores.err",
+    shell:
+        """
+        set -euo pipefail
+        . "{params.venv}"
+        mkdir -p "{params.flores_dir}"
+        python scripts/download_flores.py \
+            --languages "$(cat "{input.langs}" | paste -sd ',' -),eng_Latn" \
+            --output-dir "{params.flores_dir}"
+        touch "{output.sentinel}"
+        """
+
+
+# ==============================================================================
+# Stage 2: Bounded-memory global shuffle & train/valid split
+# ==============================================================================
+rule shuffle_and_split:
+    input:
+        raw_tsv=f"{DATA_DIR}/{CORPUS_PREFIX}.{{corpus_kind}}.tsv",
+    output:
+        train_tsv=f"{DATA_DIR}/{CORPUS_PREFIX}.{{corpus_kind}}.train.tsv",
+        valid_tsv=f"{DATA_DIR}/{CORPUS_PREFIX}.{{corpus_kind}}.valid.tsv",
+    wildcard_constraints:
+        corpus_kind="tok|llm",
+    params:
+        venv=VENV_ACTIVATE,
+        buckets=config["shuffle_buckets"],
+        tmp_base=LOCAL_TMP_BASE,
+    resources:
+        cpus_per_task=4,
+        mem_mb=10240,  # 10G
+        runtime=to_minutes("06:00:00"),
+        slurm_partition=config["slurm"]["cpu_partition"],
+    log:
+        out=f"{LOGS_DIR}/shuffle_{{corpus_kind}}.out",
+        err=f"{LOGS_DIR}/shuffle_{{corpus_kind}}.err",
+    shell:
+        """
+        set -euo pipefail
+        LOCAL_TMP="{params.tmp_base}_${{SLURM_JOB_ID:-$$}}_{wildcards.corpus_kind}"
+        mkdir -p "$LOCAL_TMP"
+        trap 'rm -rf "$LOCAL_TMP"' EXIT
+
+        . "{params.venv}"
+        python scripts/shuffle_and_split_dataset.py \
+            --input "{input.raw_tsv}" \
+            --num-buckets {params.buckets} \
+            --temp-dir "$LOCAL_TMP"
+        """
+
+
+# ==============================================================================
+# Stage 3: Prepare shared per-language corpora for evolutionary tokenizers
+# ==============================================================================
+rule prepare_evo_corpora:
+    input:
+        llm_train=f"{DATA_DIR}/{CORPUS_PREFIX}.llm.train.tsv",
+        flores=f"{FLORES_DIR}/.downloaded",
+    output:
+        ready=f"{EVO_CORPORA_DIR}/.ready.json",
+    params:
+        venv=VENV_ACTIVATE,
+        tok_prefix=TOK_PREFIX,
+        evo_dir=EVO_CORPORA_DIR,
+        flores_dir=FLORES_DIR,
+    resources:
+        cpus_per_task=8,
+        mem_mb=51200,  # 50G
+        runtime=to_minutes("4:00:00"),
+        slurm_partition=config["slurm"]["cpu_partition"],
+    log:
+        out=f"{LOGS_DIR}/prepare_evo_corpora.out",
+        err=f"{LOGS_DIR}/prepare_evo_corpora.err",
+    shell:
+        """
+        set -euo pipefail
+        . "{params.venv}"
+        python scripts/train_tokenizer.py \
+            --corpus "{input.llm_train}" \
+            --output-prefix "{params.tok_prefix}" \
+            --evo-corpora-dir "{params.evo_dir}" \
+            --flores-dir "{params.flores_dir}" \
+            --prepare-evo-corpora-only
+        """
+
+
+# ==============================================================================
+# Stage 4: Train tokenizers (baseline HF families + evolutionary PathPiece)
+# ==============================================================================
+def get_tokenizer_inputs(wildcards):
+    deps = {
+        "tok_train": f"{DATA_DIR}/{CORPUS_PREFIX}.tok.train.tsv",
+        "ratios": f"{DATA_DIR}/{CORPUS_PREFIX}.llm.ratios.json",
+    }
+    if wildcards.tokenizer_id.startswith("evolutionary."):
+        deps["evo_ready"] = f"{EVO_CORPORA_DIR}/.ready.json"
+        deps["flores"] = f"{FLORES_DIR}/.downloaded"
+        if config.get("seed_evo_with_parity_bpe", True):
+            deps["seed"] = f"{TOK_PREFIX}.parity_aware_bpe.{wildcards.vocab_size}/tokenizer.json"
+    return deps
+
+
+rule train_tokenizer:
+    input:
+        unpack(get_tokenizer_inputs),
+    output:
+        artifact=f"{TOK_PREFIX}.{{tokenizer_id}}.{{vocab_size}}/{{artifact_name}}",
+    wildcard_constraints:
+        tokenizer_id="|".join(ALL_TOKENIZER_IDS),
+        vocab_size="|".join(VOCAB_SIZES),
+        artifact_name="tokenizer\\.json|vocabulary\\.json",
+    params:
+        venv=VENV_ACTIVATE,
+        tok_prefix=TOK_PREFIX,
+        flores_dir=FLORES_DIR,
+        evo_dir=EVO_CORPORA_DIR,
+        seed_with_parity=config.get("seed_evo_with_parity_bpe", True),
+    resources:
+        cpus_per_task=8,
+        mem_mb=51200,  # 50G
+        runtime=to_minutes("5-00:00:00"),
+        slurm_partition=config["slurm"]["cpu_partition"],
+    log:
+        out=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.out",
+        err=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.err",
+    shell:
+        """
+        set -euo pipefail
+        . "{params.venv}"
+
+        TOK_ID="{wildcards.tokenizer_id}"
+        VOCAB="{wildcards.vocab_size}"
+        EXTRA_ARGS=()
+
+        if [[ "$TOK_ID" == evolutionary.* ]]; then
+            TOK_TYPE="evolutionary"
+            EVO_CFG="${{TOK_ID#evolutionary.}}"
+            EXTRA_ARGS+=(--evo-config "$EVO_CFG" --flores-dir "{params.flores_dir}" --evo-corpora-dir "{params.evo_dir}")
+            SEED_PATH="{params.tok_prefix}.parity_aware_bpe.${{VOCAB}}/tokenizer.json"
+            if [[ "{params.seed_with_parity}" == "True" && -f "$SEED_PATH" ]]; then
+                EXTRA_ARGS+=(--parity-bpe-seed "$SEED_PATH")
+            fi
+        else
+            TOK_TYPE="$TOK_ID"
+        fi
+
+        python scripts/train_tokenizer.py \
+            --corpus "{input.tok_train}" \
+            --tokenizer-type "$TOK_TYPE" \
+            --vocab-size "$VOCAB" \
+            --ratios "{input.ratios}" \
+            --output-prefix "{params.tok_prefix}" \
+            "${{EXTRA_ARGS[@]}}"
+        """
+
+
+# ==============================================================================
+# Stage 5: Tokenize and pack LLM train/valid datasets
+# ==============================================================================
+rule tokenize_and_pack:
+    input:
+        tsv=f"{DATA_DIR}/{CORPUS_PREFIX}.llm.{{split}}.tsv",
+        tok=lambda wc: tokenizer_artifact(wc.tokenizer_id, wc.vocab_size),
+    output:
+        packed=f"{PACKED_DIR}/{CORPUS_PREFIX}.llm.{{split}}.{{tokenizer_id}}.{{vocab_size}}.txt",
+    wildcard_constraints:
+        split="train|valid",
+        tokenizer_id="|".join(ALL_TOKENIZER_IDS),
+        vocab_size="|".join(VOCAB_SIZES),
+    params:
+        venv=VENV_ACTIVATE,
+        tok_prefix=TOK_PREFIX,
+    resources:
+        cpus_per_task=16,
+        mem_mb=20480,  # 20G
+        runtime=to_minutes("24:00:00"),
+        slurm_partition=config["slurm"]["cpu_partition"],
+    log:
+        out=f"{LOGS_DIR}/tokpack_{{split}}_{{tokenizer_id}}_{{vocab_size}}.out",
+        err=f"{LOGS_DIR}/tokpack_{{split}}_{{tokenizer_id}}_{{vocab_size}}.err",
+    shell:
+        """
+        set -euo pipefail
+        . "{params.venv}"
+        mkdir -p "$(dirname "{output.packed}")"
+
+        python scripts/tokenize_and_pack.py \
+            --input-tsv "{input.tsv}" \
+            --tokenizer-prefix "{params.tok_prefix}" \
+            --tokenizer-type "{wildcards.tokenizer_id}" \
+            --tokenizer-vocabulary "{wildcards.vocab_size}" \
+            --max-seq-len 1024 \
+            --prepend-cls \
+            --include-sep \
+            --output "{output.packed}"
+        """
+
+
+# ==============================================================================
+# Stage 6: 350M LLaMA Pretraining (2-GPU DDP)
+# ==============================================================================
+rule train_350m:
+    input:
+        train_file=f"{PACKED_DIR}/{CORPUS_PREFIX}.llm.train.{{tokenizer_id}}.{{vocab_size}}.txt",
+        eval_file=f"{PACKED_DIR}/{CORPUS_PREFIX}.llm.valid.{{tokenizer_id}}.{{vocab_size}}.txt",
+        tok=lambda wc: tokenizer_artifact(wc.tokenizer_id, wc.vocab_size),
+    output:
+        done=f"{CKPT_DIR}/350m_fineweb2_multi_{{tokenizer_id}}_{{vocab_size}}/.done",
+    wildcard_constraints:
+        tokenizer_id="|".join(ALL_TOKENIZER_IDS),
+        vocab_size="|".join(VOCAB_SIZES),
+    params:
+        venv=VENV_ACTIVATE,
+        model_config=config["model_config"],
+        num_gpus=config["num_gpus"],
+        lr=config["lr"],
+        beta1=config["beta1"],
+        beta2=config["beta2"],
+        batch_size=config["batch_size"],
+        total_batch_size=config["total_batch_size"],
+        num_epochs=config["num_epochs"],
+        warmup_steps_ratio=config["warmup_steps_ratio"],
+        weight_decay=config["weight_decay"],
+        dtype=config["dtype"],
+        eval_every=config["eval_every"],
+        grad_clipping=config["grad_clipping"],
+        max_length=config["max_length"],
+        wandb_mode=config["wandb_mode"],
+        ckpt_dir=CKPT_DIR,
+    resources:
+        cpus_per_task=16,
+        mem_mb=32768,  # 32G
+        runtime=to_minutes("5-00:00:00"),
+        slurm_partition=config["slurm"]["gpu_partition"],
+        slurm_extra=f"--gres=gpu:{config['num_gpus']} --constraint='{config['slurm']['gpu_constraint']}' --exclude={config['slurm']['gpu_exclude']}",
+    log:
+        out=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.out",
+        err=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.err",
+    shell:
+        """
+        set -euo pipefail
+        . "{params.venv}"
+
+        RUN_NAME="350m_fineweb2_multi_{wildcards.tokenizer_id}_{wildcards.vocab_size}"
+        SAVE_DIR="{params.ckpt_dir}/$RUN_NAME"
+        mkdir -p "$SAVE_DIR"
+
+        export MASTER_PORT=$((10000 + ${{SLURM_JOB_ID:-$$}} % 50000))
+        export CUDA_VISIBLE_DEVICES="${{CUDA_VISIBLE_DEVICES:-$(seq -s, 0 $(({params.num_gpus} - 1)))}}"
+        export OMP_NUM_THREADS=8
+        export NCCL_TIMEOUT=1800
+        export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300
+        export WANDB_MODE="{params.wandb_mode}"
+
+        # Avoid hangs caused by internal PCIe/IB hardware setup
+        export NCCL_P2P_DISABLE=1
+        export NCCL_IB_DISABLE=1
+
+        python -m torch.distributed.run \
+            --nproc_per_node {params.num_gpus} \
+            --master_port "$MASTER_PORT" \
+            torchrun_main.py \
+            --model_config "{params.model_config}" \
+            --activation_checkpointing \
+            --lr {params.lr} \
+            --beta1 {params.beta1} \
+            --beta2 {params.beta2} \
+            --batch_size {params.batch_size} \
+            --total_batch_size {params.total_batch_size} \
+            --num_epochs {params.num_epochs} \
+            --warmup_steps_ratio {params.warmup_steps_ratio} \
+            --weight_decay {params.weight_decay} \
+            --dtype {params.dtype} \
+            --eval_every {params.eval_every} \
+            --optimizer adam \
+            --grad_clipping {params.grad_clipping} \
+            --max_length {params.max_length} \
+            --workers 0 \
+            --run_name "$RUN_NAME" \
+            --save_dir "$SAVE_DIR" \
+            --dataset_name fineweb_eng \
+            --monolingual-dataset fineweb_eng \
+            --tokenizer_path "{input.tok}" \
+            --tokenizer_type "{wildcards.tokenizer_id}" \
+            --tokenizer_vocabulary "{wildcards.vocab_size}" \
+            --train_file "{input.train_file}" \
+            --eval_file "{input.eval_file}"
+
+        touch "{output.done}"
+        """
