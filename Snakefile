@@ -397,7 +397,7 @@ rule train_350m:
 
         export MASTER_PORT=$((10000 + ${{SLURM_JOB_ID:-$$}} % 50000))
         export CUDA_VISIBLE_DEVICES="${{CUDA_VISIBLE_DEVICES:-$(seq -s, 0 $(({params.num_gpus} - 1)))}}"
-        export OMP_NUM_THREADS=8
+        export OMP_NUM_THREADS=4
         export NCCL_TIMEOUT=1800
         export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300
         export WANDB_MODE="{params.wandb_mode}"
@@ -411,7 +411,6 @@ rule train_350m:
             --master_port "$MASTER_PORT" \
             torchrun_main.py \
             --model_config "{params.model_config}" \
-            --activation_checkpointing \
             --lr {params.lr} \
             --beta1 {params.beta1} \
             --beta2 {params.beta2} \
@@ -425,7 +424,7 @@ rule train_350m:
             --optimizer adam \
             --grad_clipping {params.grad_clipping} \
             --max_length {params.max_length} \
-            --workers 0 \
+            --workers 2 \
             --run_name "$RUN_NAME" \
             --save_dir "$SAVE_DIR" \
             --dataset_name fineweb_eng \
