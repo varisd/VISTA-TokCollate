@@ -103,10 +103,12 @@ rule download_fineweb2:
         llm_bytes=config["llm_target_bytes"],
         alpha=config["ratio_alpha"],
     resources:
+        job_name="dl_fineweb2",
         cpus_per_task=16,
         mem_mb=102400,  # 100G
         runtime=to_minutes("2:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
+        slurm_extra="",
     log:
         out=f"{LOGS_DIR}/download_fineweb2.out",
         err=f"{LOGS_DIR}/download_fineweb2.err",
@@ -142,10 +144,12 @@ rule download_flores:
         venv=VENV_ACTIVATE,
         flores_dir=FLORES_DIR,
     resources:
+        job_name="dl_flores",
         cpus_per_task=4,
         mem_mb=5120,  # 5G
         runtime=to_minutes("2:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
+        slurm_extra="",
     log:
         out=f"{LOGS_DIR}/download_flores.out",
         err=f"{LOGS_DIR}/download_flores.err",
@@ -177,10 +181,12 @@ rule shuffle_and_split:
         buckets=config["shuffle_buckets"],
         tmp_base=LOCAL_TMP_BASE,
     resources:
+        job_name="shuffle_{corpus_kind}",
         cpus_per_task=4,
         mem_mb=10240,  # 10G
         runtime=to_minutes("06:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
+        slurm_extra="",
     log:
         out=f"{LOGS_DIR}/shuffle_{{corpus_kind}}.out",
         err=f"{LOGS_DIR}/shuffle_{{corpus_kind}}.err",
@@ -214,10 +220,12 @@ rule prepare_evo_corpora:
         evo_dir=EVO_CORPORA_DIR,
         flores_dir=FLORES_DIR,
     resources:
+        job_name="prep_evo_corpora",
         cpus_per_task=8,
         mem_mb=51200,  # 50G
         runtime=to_minutes("4:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
+        slurm_extra="",
     log:
         out=f"{LOGS_DIR}/prepare_evo_corpora.out",
         err=f"{LOGS_DIR}/prepare_evo_corpora.err",
@@ -250,10 +258,12 @@ rule train_baseline_tokenizer:
         venv=VENV_ACTIVATE,
         tok_prefix=TOK_PREFIX,
     resources:
+        job_name="tok_{tokenizer_id}_{vocab_size}",
         cpus_per_task=8,
         mem_mb=51200,  # 50G
         runtime=to_minutes("12:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
+        slurm_extra="",
     log:
         out=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.err",
@@ -293,10 +303,12 @@ rule train_evolutionary_tokenizer:
         evo_dir=EVO_CORPORA_DIR,
         seed_with_parity=config.get("seed_evo_with_parity_bpe", True),
     resources:
+        job_name="tok_evo.{evo_config}_{vocab_size}",
         cpus_per_task=8,
         mem_mb=51200,  # 50G
         runtime=to_minutes("5-00:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
+        slurm_extra="",
     log:
         out=f"{LOGS_DIR}/toktrain_evolutionary_{{evo_config}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/toktrain_evolutionary_{{evo_config}}_{{vocab_size}}.err",
@@ -339,10 +351,12 @@ rule tokenize_and_pack:
         venv=VENV_ACTIVATE,
         tok_prefix=TOK_PREFIX,
     resources:
+        job_name="pack_{split}_{tokenizer_id}_{vocab_size}",
         cpus_per_task=16,
         mem_mb=20480,  # 20G
         runtime=to_minutes("24:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
+        slurm_extra="",
     log:
         out=f"{LOGS_DIR}/tokpack_{{split}}_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/tokpack_{{split}}_{{tokenizer_id}}_{{vocab_size}}.err",
@@ -396,6 +410,7 @@ rule train_350m:
         wandb_mode=config["wandb_mode"],
         ckpt_dir=CKPT_DIR,
     resources:
+        job_name="350m_{tokenizer_id}_{vocab_size}",
         cpus_per_task=16,
         mem_mb=32768,  # 32G
         runtime=to_minutes("5-00:00:00"),
