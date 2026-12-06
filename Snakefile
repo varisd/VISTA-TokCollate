@@ -237,28 +237,55 @@ rule prepare_evo_corpora:
 # ==============================================================================
 # Stage 4: Train tokenizers (baseline HF families + evolutionary PathPiece)
 # ==============================================================================
-def get_tokenizer_inputs(wildcards):
-    deps = {
-        "tok_train": f"{DATA_DIR}/{CORPUS_PREFIX}.tok.train.tsv",
-        "ratios": f"{DATA_DIR}/{CORPUS_PREFIX}.llm.ratios.json",
-    }
-    if wildcards.tokenizer_id.startswith("evolutionary."):
-        deps["evo_ready"] = f"{EVO_CORPORA_DIR}/.ready.json"
-        deps["flores"] = f"{FLORES_DIR}/.downloaded"
-        if config.get("seed_evo_with_parity_bpe", True):
-            deps["seed"] = f"{TOK_PREFIX}.parity_aware_bpe.{wildcards.vocab_size}/tokenizer.json"
-    return deps
-
-
-rule train_tokenizer:
+rule train_baseline_tokenizer:
     input:
-        unpack(get_tokenizer_inputs),
+        tok_train=f"{DATA_DIR}/{CORPUS_PREFIX}.tok.train.tsv",
+        ratios=f"{DATA_DIR}/{CORPUS_PREFIX}.llm.ratios.json",
     output:
-        artifact=f"{TOK_PREFIX}.{{tokenizer_id}}.{{vocab_size}}/{{artifact_name}}",
+        artifact=f"{TOK_PREFIX}.{{tokenizer_id}}.{{vocab_size}}/tokenizer.json",
     wildcard_constraints:
-        tokenizer_id="|".join(ALL_TOKENIZER_IDS),
+        tokenizer_id="|".join(BASELINE_TOKENIZERS),
         vocab_size="|".join(VOCAB_SIZES),
-        artifact_name="tokenizer\\.json|vocabulary\\.json",
+    params:
+        venv=VENV_ACTIVATE,
+        tok_prefix=TOK_PREFIX,
+    resources:
+        cpus_per_task=8,
+        mem_mb=51200,  # 50G
+        runtime=to_minutes("12:00:00"),
+        slurm_partition=config["slurm"]["cpu_partition"],
+    log:
+        out=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.out",
+        err=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.err",
+    shell:
+        """
+        set -euo pipefail
+        . "{params.venv}"
+
+        python scripts/train_tokenizer.py \
+            --corpus "{input.tok_train}" \
+            --tokenizer-type "{wildcards.tokenizer_id}" \
+            --vocab-size "{wildcards.vocab_size}" \
+            --ratios "{input.ratios}" \
+            --output-prefix "{params.tok_prefix}"
+        """
+
+
+rule train_evolutionary_tokenizer:
+    input:
+        tok_train=f"{DATA_DIR}/{CORPUS_PREFIX}.tok.train.tsv",
+        evo_ready=f"{EVO_CORPORA_DIR}/.ready.json",
+        flores=f"{FLORES_DIR}/.downloaded",
+        seed=(
+            f"{TOK_PREFIX}.parity_aware_bpe.{{vocab_size}}/tokenizer.json"
+            if config.get("seed_evo_with_parity_bpe", True)
+            else []
+        ),
+    output:
+        artifact=f"{TOK_PREFIX}.evolutionary.{{evo_config}}.{{vocab_size}}/vocabulary.json",
+    wildcard_constraints:
+        evo_config="|".join(EVO_CONFIGS),
+        vocab_size="|".join(VOCAB_SIZES),
     params:
         venv=VENV_ACTIVATE,
         tok_prefix=TOK_PREFIX,
@@ -271,34 +298,25 @@ rule train_tokenizer:
         runtime=to_minutes("5-00:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
     log:
-        out=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.out",
-        err=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.err",
+        out=f"{LOGS_DIR}/toktrain_evolutionary_{{evo_config}}_{{vocab_size}}.out",
+        err=f"{LOGS_DIR}/toktrain_evolutionary_{{evo_config}}_{{vocab_size}}.err",
     shell:
         """
         set -euo pipefail
         . "{params.venv}"
 
-        TOK_ID="{wildcards.tokenizer_id}"
-        VOCAB="{wildcards.vocab_size}"
         EXTRA_ARGS=()
-
-        if [[ "$TOK_ID" == evolutionary.* ]]; then
-            TOK_TYPE="evolutionary"
-            EVO_CFG="${{TOK_ID#evolutionary.}}"
-            EXTRA_ARGS+=(--evo-config "$EVO_CFG" --flores-dir "{params.flores_dir}" --evo-corpora-dir "{params.evo_dir}")
-            SEED_PATH="{params.tok_prefix}.parity_aware_bpe.${{VOCAB}}/tokenizer.json"
-            if [[ "{params.seed_with_parity}" == "True" && -f "$SEED_PATH" ]]; then
-                EXTRA_ARGS+=(--parity-bpe-seed "$SEED_PATH")
-            fi
-        else
-            TOK_TYPE="$TOK_ID"
+        if [[ "{params.seed_with_parity}" == "True" && -f "{input.seed}" ]]; then
+            EXTRA_ARGS+=(--parity-bpe-seed "{input.seed}")
         fi
 
         python scripts/train_tokenizer.py \
             --corpus "{input.tok_train}" \
-            --tokenizer-type "$TOK_TYPE" \
-            --vocab-size "$VOCAB" \
-            --ratios "{input.ratios}" \
+            --tokenizer-type evolutionary \
+            --evo-config "{wildcards.evo_config}" \
+            --vocab-size "{wildcards.vocab_size}" \
+            --flores-dir "{params.flores_dir}" \
+            --evo-corpora-dir "{params.evo_dir}" \
             --output-prefix "{params.tok_prefix}" \
             "${{EXTRA_ARGS[@]}}"
         """
