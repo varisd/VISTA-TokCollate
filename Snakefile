@@ -12,7 +12,7 @@ EVO_CORPORA_DIR = config["evo_corpora_dir"]
 TOK_PREFIX = config["tokenizer_prefix"]
 PACKED_DIR = config["packed_dir"]
 CKPT_DIR = config["checkpoints_dir"]
-LOGS_DIR = config["logs_dir"]
+LOGS_DIR = str(Path(config["logs_dir"]).resolve())
 CORPUS_PREFIX = config["corpus_prefix"]
 
 VOCAB_SIZES = [str(v) for v in config["vocab_sizes"]]
@@ -415,7 +415,7 @@ rule train_350m:
         mem_mb=32768,  # 32G
         runtime=to_minutes("5-00:00:00"),
         slurm_partition=config["slurm"]["gpu_partition"],
-        slurm_extra=f"--gres=gpu:{config['num_gpus']} --constraint='{config['slurm']['gpu_constraint']}' --exclude={config['slurm']['gpu_exclude']}",
+        slurm_extra=f"--gres=gpu:{config['num_gpus']} --constraint={config['slurm']['gpu_constraint']} --exclude={config['slurm']['gpu_exclude']}",
     log:
         out=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.err",
