@@ -385,6 +385,7 @@ rule train_350m:
     input:
         train_file=f"{PACKED_DIR}/{CORPUS_PREFIX}.llm.train.{{tokenizer_id}}.{{vocab_size}}.txt",
         eval_file=f"{PACKED_DIR}/{CORPUS_PREFIX}.llm.valid.{{tokenizer_id}}.{{vocab_size}}.txt",
+        valid_tsv=f"{DATA_DIR}/{CORPUS_PREFIX}.llm.valid.tsv",
         tok=lambda wc: tokenizer_artifact(wc.tokenizer_id, wc.vocab_size),
     output:
         done=f"{CKPT_DIR}/350m_fineweb2_multi_{{tokenizer_id}}_{{vocab_size}}/.done",
@@ -440,6 +441,8 @@ rule train_350m:
         export NCCL_P2P_DISABLE=1
         export NCCL_IB_DISABLE=1
 
+        EVAL_BYTES=$(awk -F'\t' 'NR>1 && $1 ~ /^[0-9]+$/ {{s+=$1}} END {{print s+0}}' "{input.valid_tsv}")
+
         python -m torch.distributed.run \
             --nproc_per_node {params.num_gpus} \
             --master_port "$MASTER_PORT" \
@@ -467,7 +470,8 @@ rule train_350m:
             --tokenizer_type "{wildcards.tokenizer_id}" \
             --tokenizer_vocabulary "{wildcards.vocab_size}" \
             --train_file "{input.train_file}" \
-            --eval_file "{input.eval_file}"
+            --eval_file "{input.eval_file}" \
+            --eval_bytes "$EVAL_BYTES"
 
         touch "{output.done}"
         """
