@@ -441,7 +441,7 @@ rule train_350m:
         export NCCL_P2P_DISABLE=1
         export NCCL_IB_DISABLE=1
 
-        EVAL_BYTES=$(awk -F'\t' 'NR>1 && $1 ~ /^[0-9]+$/ {{s+=$1}} END {{print s+0}}' "{input.valid_tsv}")
+        EVAL_BYTES=$(awk -F'\011' 'NR>1 && $1 ~ /^[0-9]+$/ {{s+=$1}} END {{print s+0}}' "{input.valid_tsv}")
 
         python -m torch.distributed.run \
             --nproc_per_node {params.num_gpus} \
