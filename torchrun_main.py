@@ -443,6 +443,8 @@ def parse_args(args):
                         help="Packed ints-per-line training file (overrides pipeline data discovery)")
     parser.add_argument("--eval_file", type=str, default=None,
                         help="Packed ints-per-line evaluation file (optional)")
+    parser.add_argument("--eval_bytes", type=int, default=None,
+                        help="Detokenized UTF-8 byte count of eval_file for exact val_bpb")
     parser.add_argument("--dataset_name", type=str, default=None,
                         help="Human-readable dataset name for logs and checkpoint metadata")
 
@@ -1245,9 +1247,29 @@ def main(args):
         else:
             raise ValueError(f"Optimizer {args.optimizer} not supported for muP")
     else:
-        # Standard optimizer without muP LR scaling
+        raw_model = model.module if hasattr(model, "module") else model
+        decay_params, no_decay_params = [], []
+        for name, param in raw_model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if (
+                param.ndim < 2
+                or "norm" in name.lower()
+                or "bias" in name.lower()
+                or "embed_tokens" in name
+                or "position_embeddings" in name
+            ):
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
+        optim_groups = [
+            {"params": decay_params, "weight_decay": args.weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ]
+        optim_groups = [g for g in optim_groups if len(g["params"]) > 0]
+        logger.info(f"Standard optim groups: decay={len(decay_params)}, no_decay={len(no_decay_params)}")
         if args.optimizer.lower() == "adam":
-            optimizer = torch.optim.Adam(trainable_params, lr=args.lr, weight_decay=args.weight_decay, eps=args.eps, betas=(args.beta1, args.beta2))
+            optimizer = torch.optim.AdamW(optim_groups, lr=args.lr, eps=args.eps, betas=(args.beta1, args.beta2))
         else:
             raise ValueError(f"Optimizer {args.optimizer} not supported")
     ### End muP/CompleteP code ###
@@ -1481,6 +1503,20 @@ def main(args):
             epoch_update_step += 1  # Increment epoch update step counter
             update_time = time.time() - update_time
 
+            if update_step == 200:
+                raw_model = model.module if hasattr(model, "module") else model
+                norm_means = [
+                    p.detach().float().abs().mean().item()
+                    for n, p in raw_model.named_parameters()
+                    if "norm" in n.lower() and p.ndim == 1
+                ]
+                emb_std = raw_model.model.embed_tokens.weight.detach().float().std().item()
+                min_norm = min(norm_means) if norm_means else float("nan")
+                if global_rank == 0:
+                    logger.info(f"[step 200 health] min_norm_abs_mean={min_norm:.4f} embed_std={emb_std:.5f}")
+                if norm_means and min_norm < 0.5:
+                    raise RuntimeError(f"Norm collapse at step 200: min_norm_abs_mean={min_norm:.4f}")
+
             # Adaptive checkpointing based on epoch and step
             if (
                 epoch_update_step in checkpoint_steps
@@ -1565,10 +1601,14 @@ def main(args):
                     track_bytes=False, monolingual_dataset=args.monolingual_dataset, args=args
                 )
                 
+                eval_bpb = None
+                if args.eval_bytes and args.eval_bytes > 0 and eval_tokens > 0 and eval_loss is not None:
+                    eval_bpb = (eval_loss * eval_tokens) / (args.eval_bytes * math.log(2))
                 eval_metrics = {
                     "eval_loss": eval_loss,
                     "eval_perplexity": math.exp(eval_loss) if eval_loss is not None else None,
                     "eval_tokens": eval_tokens,
+                    "eval_bpb": eval_bpb,
                 }
                 
                 # Add BPB metrics if byte tracking is enabled
@@ -1582,6 +1622,7 @@ def main(args):
                             "iter": global_step,
                             "train/loss": loss.item(),
                             "val/loss": eval_loss,
+                            "val/bpb": "" if eval_bpb is None else eval_bpb,
                             "lr": optimizer.param_groups[0]["lr"],
                         }
                         csv_logger.log(csv_metrics)

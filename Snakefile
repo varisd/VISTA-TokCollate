@@ -410,7 +410,7 @@ rule train_350m:
         wandb_mode=config["wandb_mode"],
         ckpt_dir=CKPT_DIR,
     resources:
-        job_name="350m_{tokenizer_id}_{vocab_size}",
+        job_name=lambda wc: f"350m_{wc.tokenizer_id}_{wc.vocab_size}",
         cpus_per_task=16,
         mem_mb=32768,  # 32G
         runtime=to_minutes("5-00:00:00"),
@@ -421,6 +421,7 @@ rule train_350m:
         err=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.err",
     shell:
         """
+        exec >"{log.out}" 2>"{log.err}"
         set -euo pipefail
         . "{params.venv}"
 
@@ -429,10 +430,10 @@ rule train_350m:
         mkdir -p "$SAVE_DIR"
 
         export MASTER_PORT=$((10000 + ${{SLURM_JOB_ID:-$$}} % 50000))
-        export CUDA_VISIBLE_DEVICES="${{CUDA_VISIBLE_DEVICES:-$(seq -s, 0 $(({params.num_gpus} - 1)))}}"
         export OMP_NUM_THREADS=4
         export NCCL_TIMEOUT=1800
         export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300
+        export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
         export WANDB_MODE="{params.wandb_mode}"
 
         # Avoid hangs caused by internal PCIe/IB hardware setup
