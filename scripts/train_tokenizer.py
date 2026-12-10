@@ -423,7 +423,7 @@ def train_evolutionary(
         monolingual_data_files=[str(p) for p in mono_files],
         parallel_data_files=[str(p) for p in dev_files],
         vocab_size=evo_vocab_size,
-        generations=200,
+        generations=50,
         population_size=population_size,
         elite_size=20,
         mutation_rate=0.7,
