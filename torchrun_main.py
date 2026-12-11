@@ -450,7 +450,6 @@ def parse_args(args):
 
     # Tokenizer selection (legacy and current pipeline names)
     parser.add_argument("--tokenizer_type", type=str, default="bpe_unscaled",
-                        type=str,
                         help="Tokenizer family")
     parser.add_argument("--tokenizer_vocabulary", type=str, default="32768",
                         help="Tokenizer vocabulary size")

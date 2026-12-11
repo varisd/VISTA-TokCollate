@@ -265,7 +265,6 @@ def parse_args() -> argparse.Namespace:
         "--tokenizer-type",
         type=str,
         required=True,
-        type=str,
         help="Tokenizer family name.",
     )
     parser.add_argument(
