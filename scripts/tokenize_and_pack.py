@@ -265,7 +265,7 @@ def parse_args() -> argparse.Namespace:
         "--tokenizer-type",
         type=str,
         required=True,
-        choices=["bpe", "wordpiece", "parity_aware_bpe", "evolutionary"],
+        type=str,
         help="Tokenizer family name.",
     )
     parser.add_argument(
@@ -328,7 +328,7 @@ def main() -> int:
 
     logger.info("Packing %s -> %s (max_seq_len=%d)", args.input_tsv, output_path, args.max_seq_len)
 
-    if args.tokenizer_type == "evolutionary":
+    if args.tokenizer_type == "evolutionary" or args.tokenizer_type.startswith("evolutionary."):
         vocabulary_path = (tokenizer_dir / "vocabulary.json").resolve()
         if not vocabulary_path.exists():
             raise FileNotFoundError(f"Evolutionary vocabulary file not found: {vocabulary_path}")
