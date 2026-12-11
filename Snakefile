@@ -108,7 +108,7 @@ rule download_fineweb2:
         mem_mb=102400,  # 100G
         runtime=to_minutes("2:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
-        slurm_extra="",
+        slurm_extra="-J dl_fineweb2",
     log:
         out=f"{LOGS_DIR}/download_fineweb2.out",
         err=f"{LOGS_DIR}/download_fineweb2.err",
@@ -149,7 +149,7 @@ rule download_flores:
         mem_mb=5120,  # 5G
         runtime=to_minutes("2:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
-        slurm_extra="",
+        slurm_extra="-J dl_flores",
     log:
         out=f"{LOGS_DIR}/download_flores.out",
         err=f"{LOGS_DIR}/download_flores.err",
@@ -186,7 +186,7 @@ rule shuffle_and_split:
         mem_mb=10240,  # 10G
         runtime=to_minutes("06:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
-        slurm_extra="",
+        slurm_extra="-J shuffle_{corpus_kind}",
     log:
         out=f"{LOGS_DIR}/shuffle_{{corpus_kind}}.out",
         err=f"{LOGS_DIR}/shuffle_{{corpus_kind}}.err",
@@ -225,7 +225,7 @@ rule prepare_evo_corpora:
         mem_mb=51200,  # 50G
         runtime=to_minutes("4:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
-        slurm_extra="",
+        slurm_extra="-J prep_evo_corpora",
     log:
         out=f"{LOGS_DIR}/prepare_evo_corpora.out",
         err=f"{LOGS_DIR}/prepare_evo_corpora.err",
@@ -263,7 +263,7 @@ rule train_baseline_tokenizer:
         mem_mb=51200,  # 50G
         runtime=to_minutes("12:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
-        slurm_extra="",
+        slurm_extra="-J tok_{tokenizer_id}_{vocab_size}",
     log:
         out=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/toktrain_{{tokenizer_id}}_{{vocab_size}}.err",
@@ -308,7 +308,7 @@ rule train_evolutionary_tokenizer:
         mem_mb=51200,  # 50G
         runtime=to_minutes("5-00:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
-        slurm_extra="",
+        slurm_extra="-J tok_evo.{evo_config}_{vocab_size}",
     log:
         out=f"{LOGS_DIR}/toktrain_evolutionary_{{evo_config}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/toktrain_evolutionary_{{evo_config}}_{{vocab_size}}.err",
@@ -356,7 +356,7 @@ rule tokenize_and_pack:
         mem_mb=20480,  # 20G
         runtime=to_minutes("24:00:00"),
         slurm_partition=config["slurm"]["cpu_partition"],
-        slurm_extra="",
+        slurm_extra="-J pack_{split}_{tokenizer_id}_{vocab_size}",
     log:
         out=f"{LOGS_DIR}/tokpack_{{split}}_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/tokpack_{{split}}_{{tokenizer_id}}_{{vocab_size}}.err",
@@ -411,12 +411,12 @@ rule train_350m:
         wandb_mode=config["wandb_mode"],
         ckpt_dir=CKPT_DIR,
     resources:
-        job_name=lambda wc: f"350m_{wc.tokenizer_id}_{wc.vocab_size}",
+        job_name="350m_{tokenizer_id}_{vocab_size}",
         cpus_per_task=16,
         mem_mb=32768,  # 32G
         runtime=to_minutes("5-00:00:00"),
         slurm_partition=config["slurm"]["gpu_partition"],
-        slurm_extra=f"--gres=gpu:{config['num_gpus']} --constraint={config['slurm']['gpu_constraint']} --exclude={config['slurm']['gpu_exclude']}",
+        slurm_extra=f"-J 350m_{{tokenizer_id}}_{{vocab_size}} --gres=gpu:{config['num_gpus']} --constraint={config['slurm']['gpu_constraint']} --exclude={config['slurm']['gpu_exclude']}",
     log:
         out=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.err",
