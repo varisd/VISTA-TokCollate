@@ -415,11 +415,12 @@ rule train_350m:
         max_length=config["max_length"],
         wandb_mode=config["wandb_mode"],
         ckpt_dir=CKPT_DIR,
+    retries: 15
     resources:
         job_name="350m_{tokenizer_id}_{vocab_size}",
         cpus_per_task=16,
         mem_mb=32768,  # 32G
-        runtime=to_minutes("5-00:00:00"),
+        runtime=to_minutes("2-00:00:00"),
         slurm_partition=config["slurm"]["gpu_partition"],
         slurm_extra=f"--gres=gpu:{config['num_gpus']} --constraint={config['slurm']['gpu_constraint']} --exclude={config['slurm']['gpu_exclude']}",
     log:
@@ -433,6 +434,8 @@ rule train_350m:
 
         RUN_NAME="350m_fineweb2_multi_{wildcards.tokenizer_id}_{wildcards.vocab_size}"
         SAVE_DIR="{params.ckpt_dir}/$RUN_NAME"
+        MANIFEST_FILE="{params.ckpt_dir}/verified_resume_manifest.json"
+        SAVE_EVERY_VAL="2000"
         mkdir -p "$SAVE_DIR"
 
         export MASTER_PORT=$((10000 + ${{SLURM_JOB_ID:-$$}} % 50000))
@@ -441,13 +444,49 @@ rule train_350m:
         export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=300
         export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
         export WANDB_MODE="{params.wandb_mode}"
-
-        # Avoid hangs caused by internal PCIe/IB hardware setup
         export NCCL_P2P_DISABLE=1
         export NCCL_IB_DISABLE=1
 
         EVAL_BYTES=$(awk -F'\011' 'NR>1 && $1 ~ /^[0-9]+$/ {{s+=$1}} END {{print s+0}}' "{input.valid_tsv}")
 
+        # 1. Resolve latest safe checkpoint via script (with version-sorted directory fallback)
+        RESUME_CKPT=""
+        if [[ -f "$MANIFEST_FILE" && -f "scripts/verify_and_prepare_resume.py" ]]; then
+            RESUME_CKPT="$(python scripts/verify_and_prepare_resume.py --ckpt-dir "{params.ckpt_dir}" --manifest-out "$MANIFEST_FILE" --print-latest-ckpt "$RUN_NAME" 2>/dev/null || true)"
+        fi
+
+        if [[ -z "$RESUME_CKPT" && -d "$SAVE_DIR" ]]; then
+            while IFS= read -r cand; do
+                if [[ -d "$cand" ]] && find "$cand" -type f -size +0c 2>/dev/null | grep -q .; then
+                    RESUME_CKPT="$cand"
+                elif [[ -f "$cand" && -s "$cand" ]]; then
+                    RESUME_CKPT="$cand"
+                fi
+            done < <(
+                find "$SAVE_DIR" -maxdepth 1 \( -name "model_*" -o -name "checkpoint_*" -o -name "ckpt_*" \) 2>/dev/null | sort -V || true
+            )
+        fi
+
+        # 2. Build optional CLI flags based on what torchrun_main.py supports
+        TORCHRUN_HELP="$(python torchrun_main.py --help 2>&1 || true)"
+        EXTRA_ARGS=()
+
+        if [[ -n "$RESUME_CKPT" ]]; then
+            if grep -q -- "--continue_from" <<<"$TORCHRUN_HELP"; then
+                echo "[resume] Resuming $RUN_NAME from: $RESUME_CKPT"
+                EXTRA_ARGS+=(--continue_from "$RESUME_CKPT")
+            else
+                echo "[resume] WARNING: Found $RESUME_CKPT, but --continue_from is not supported; starting fresh."
+            fi
+        else
+            echo "[resume] No checkpoint found for $RUN_NAME; starting fresh."
+        fi
+
+        if grep -q -- "--save_every" <<<"$TORCHRUN_HELP"; then
+            EXTRA_ARGS+=(--save_every "$SAVE_EVERY_VAL")
+        fi
+
+        # 3. Launch distributed training
         python -m torch.distributed.run \
             --nproc_per_node {params.num_gpus} \
             --master_port "$MASTER_PORT" \
@@ -476,7 +515,8 @@ rule train_350m:
             --tokenizer_vocabulary "{wildcards.vocab_size}" \
             --train_file "{input.train_file}" \
             --eval_file "{input.eval_file}" \
-            --eval_bytes "$EVAL_BYTES"
+            --eval_bytes "$EVAL_BYTES" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
         touch "{output.done}"
         """
