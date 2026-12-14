@@ -351,6 +351,7 @@ rule tokenize_and_pack:
     params:
         venv=VENV_ACTIVATE,
         tok_prefix=TOK_PREFIX,
+        batch_size=4096,
     resources:
         job_name="pack_{split}_{tokenizer_id}_{vocab_size}",
         cpus_per_task=16,
