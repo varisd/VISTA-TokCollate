@@ -217,6 +217,7 @@ rule prepare_evo_corpora:
     params:
         venv=VENV_ACTIVATE,
         tok_prefix=TOK_PREFIX,
+        batch_size=4096,
         evo_dir=EVO_CORPORA_DIR,
         flores_dir=FLORES_DIR,
     resources:
@@ -364,6 +365,7 @@ rule tokenize_and_pack:
         """
         set -euo pipefail
         . "{params.venv}"
+        export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
         mkdir -p "$(dirname "{output.packed}")"
 
         python scripts/tokenize_and_pack.py \
@@ -374,6 +376,8 @@ rule tokenize_and_pack:
             --max-seq-len 1024 \
             --prepend-cls \
             --include-sep \
+            --batch-size "{params.batch_size}" \
+            --num-workers "{resources.cpus_per_task}" \
             --output "{output.packed}"
         """
 
