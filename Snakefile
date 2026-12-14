@@ -447,6 +447,40 @@ rule train_350m:
         export NCCL_P2P_DISABLE=1
         export NCCL_IB_DISABLE=1
 
+        # Detect smallest assigned GPU VRAM (in MiB) and pick batch_size dynamically
+        DEFAULT_BATCH_SIZE="{params.batch_size}"
+        BATCH_SIZE_VAL="$DEFAULT_BATCH_SIZE"
+        MIN_VRAM_MIB=""
+
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            MIN_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n | head -n 1 | cut -d. -f1 || true)"
+        fi
+
+        if [[ -z "$MIN_VRAM_MIB" ]]; then
+            MIN_VRAM_MIB="$(python - <<'PY' 2>/dev/null || true
+import torch
+if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+    props = [torch.cuda.get_device_properties(i) for i in range(torch.cuda.device_count())]
+    print(int(min(p.total_memory for p in props) // (1024 * 1024)))
+PY
+)"
+        fi
+
+        if [[ -n "$MIN_VRAM_MIB" ]]; then
+            if (( MIN_VRAM_MIB >= 70000 )); then
+                BATCH_SIZE_VAL="32"
+            elif (( MIN_VRAM_MIB >= 38000 )); then
+                BATCH_SIZE_VAL="16"
+            else
+                BATCH_SIZE_VAL="$DEFAULT_BATCH_SIZE"
+            fi
+            printf '[vram] Detected min GPU memory: %s MiB -> using batch_size=%s
+' "$MIN_VRAM_MIB" "$BATCH_SIZE_VAL"
+        else
+            printf '[vram] Could not detect GPU memory; falling back to batch_size=%s
+' "$BATCH_SIZE_VAL"
+        fi
+
         EVAL_BYTES=$(awk -F'\011' 'NR>1 && $1 ~ /^[0-9]+$/ {{s+=$1}} END {{print s+0}}' "{input.valid_tsv}")
 
         # 1. Resolve latest safe checkpoint via script (with version-sorted directory fallback)
@@ -495,7 +529,7 @@ rule train_350m:
             --lr {params.lr} \
             --beta1 {params.beta1} \
             --beta2 {params.beta2} \
-            --batch_size {params.batch_size} \
+            --batch_size "$BATCH_SIZE_VAL" \
             --total_batch_size {params.total_batch_size} \
             --num_epochs {params.num_epochs} \
             --warmup_steps_ratio {params.warmup_steps_ratio} \
@@ -516,7 +550,7 @@ rule train_350m:
             --train_file "{input.train_file}" \
             --eval_file "{input.eval_file}" \
             --eval_bytes "$EVAL_BYTES" \
-            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+            ${{EXTRA_ARGS[@]+"${{EXTRA_ARGS[@]}}"}}
 
         touch "{output.done}"
         """
