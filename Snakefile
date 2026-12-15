@@ -422,7 +422,9 @@ rule train_350m:
         mem_mb=32768,  # 32G
         runtime=to_minutes("2-00:00:00"),
         slurm_partition=config["slurm"]["gpu_partition"],
-        slurm_extra=f"--gres=gpu:{config['num_gpus']} --constraint={config['slurm']['gpu_constraint']} --exclude={config['slurm']['gpu_exclude']}",
+        constraint=config["slurm"]["gpu_constraint"],
+        gpu=config["num_gpus"],
+        slurm_extra=f"--exclude={config['slurm']['gpu_exclude']}",
     log:
         out=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.err",
