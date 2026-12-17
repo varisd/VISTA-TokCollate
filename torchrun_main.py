@@ -1,4 +1,5 @@
 import os
+import signal
 from torch.distributed.launcher.api import LaunchConfig, elastic_launch
 import time
 import json
@@ -275,17 +276,29 @@ def calculate_dataset_size(file_path, tokenizer=None, max_length=1024, sample_si
     return stats
 
 
-def calculate_checkpoint_intervals(epoch, steps_per_epoch):
+_GRACEFUL_SAVE_REQUESTED = False
+
+
+def _request_graceful_save(signum, _frame):
+    global _GRACEFUL_SAVE_REQUESTED
+    _GRACEFUL_SAVE_REQUESTED = True
+    logger.warning(f"Received signal {signum}; will save checkpoint and exit cleanly at next update boundary.")
+
+
+def calculate_checkpoint_intervals(epoch, steps_per_epoch, save_every=None):
     """
-    Calculate checkpoint intervals for adaptive checkpointing strategy.
-    
-    Args:
-        epoch (int): Current epoch (1-indexed)
-        steps_per_epoch (int): Number of steps per epoch
-    
-    Returns:
-        list: Epoch-relative steps (1-indexed) at which to checkpoint within the epoch
+    Calculate epoch-relative steps (1-indexed) at which to checkpoint within an epoch.
+    If save_every (> 0) is provided, use step-based intervals so checkpoints are not
+    spaced too far apart when reducing job wall time.
     """
+    if steps_per_epoch <= 0:
+        return []
+    if save_every is not None and save_every > 0:
+        steps = list(range(save_every, steps_per_epoch + 1, save_every))
+        if steps_per_epoch not in steps:
+            steps.append(steps_per_epoch)
+        return sorted(set(steps))
+
     if epoch == 1:
         checkpoints_per_epoch = 8
     elif epoch == 2:
@@ -390,13 +403,13 @@ def parse_args(args):
                         help="Ratio of warmup steps to total training steps (default: 0.05 = 5%%)")
     parser.add_argument("--attention_dropout", type=float, default=0.0,
                         help="Dropout probability applied inside attention (scaled dot-product)")
-    parser.add_argument("--eval_every", type=int, default=2_000)
+    parser.add_argument("--eval_every", type=int, default=500)
     parser.add_argument("--num_epochs", type=int, default=10,
                         help="Number of epochs to train for (default: 10)")
     parser.add_argument("--max_train_tokens", type=training_utils.max_train_tokens_to_number, default=None,
                         help="Number of tokens to train on. Overwrites num_epochs. "
                              "You can use M and B suffixes, e.g. 100M or 1B.")
-    parser.add_argument("--save_every", type=int, default=10000)
+    parser.add_argument("--save_every", type=int, default=1500)
     parser.add_argument("--save_dir", type=str, default=None)
     parser.add_argument("--tags", type=str, default=None)
     parser.add_argument("--dtype", type=str, default="bfloat16" if torch.cuda.is_bf16_supported() else "float32")
@@ -624,6 +637,8 @@ def main(args):
     logger.info(f"Global rank {global_rank}, local rank {local_rank}, device: {torch.cuda.current_device()}")
 
     dist.init_process_group(backend="nccl", rank=global_rank, world_size=world_size)
+    signal.signal(signal.SIGUSR1, _request_graceful_save)
+    signal.signal(signal.SIGTERM, _request_graceful_save)
 
     logger.info("Process group initialized")
     device = f"cuda:{local_rank}"
@@ -1346,11 +1361,13 @@ def main(args):
     # EPOCH-BASED TRAINING LOOP
     # ##############################
 
-    # Calculate adaptive checkpoint intervals for each epoch using per-epoch planned updates
+    # Calculate checkpoint intervals for each epoch using per-epoch planned updates and save_every
     epoch_checkpoint_plans = {}
     for epoch in range(1, args.num_epochs + 1):
         planned_updates = max(1, steps_in_epoch.get(epoch, 0))
-        epoch_checkpoint_plans[epoch] = calculate_checkpoint_intervals(epoch, planned_updates)
+        epoch_checkpoint_plans[epoch] = calculate_checkpoint_intervals(
+            epoch, planned_updates, save_every=getattr(args, "save_every", None)
+        )
         logger.info(f"Epoch {epoch} checkpoint plan (epoch-relative steps): {epoch_checkpoint_plans[epoch]} out of {planned_updates} total steps")
 
     for epoch in range(current_epoch, args.num_epochs + 1):
@@ -1695,6 +1712,51 @@ def main(args):
                 wandb.log(metrics_to_log, step=global_step)
             update_time = time.time()
 
+            # Check for graceful pre-timeout signal at clean update step boundary
+            stop_now = torch.tensor(int(_GRACEFUL_SAVE_REQUESTED), device=device)
+            if not args.single_gpu and dist.is_available() and dist.is_initialized():
+                dist.all_reduce(stop_now, op=dist.ReduceOp.MAX)
+
+            if stop_now.item() > 0:
+                if global_rank == 0 and epoch_update_step > 0 and epoch_update_step not in epoch_checkpoints_saved:
+                    checkpoint_name = f"epoch_{current_epoch}_step_{epoch_update_step}_sig"
+                    current_model_directory = f"{args.save_dir}/model_{checkpoint_name}"
+                    logger.info(f"Saving pre-timeout checkpoint to {current_model_directory}")
+                    epoch_checkpoints_saved.append(epoch_update_step)
+
+                    tokenizer.save_pretrained(current_model_directory)
+                    model_to_save = model.module if hasattr(model, "module") else model
+                    if hasattr(model_to_save, "config"):
+                        model_to_save.config.pad_token_id = tokenizer.pad_token_id
+                        model_to_save.config.vocab_size = len(tokenizer)
+
+                    os.makedirs(args.save_dir, exist_ok=True)
+                    model_to_save.save_pretrained(current_model_directory, max_shard_size="100GB")
+
+                    optimizer_checkpoint = {
+                        "optimizer": optimizer.state_dict(),
+                        "scheduler": scheduler.state_dict(),
+                        "update_step": update_step,
+                        "global_step": global_step,
+                        "config": run_config,
+                        "wandb": wandb.run.dir if wandb.run else None,
+                        "dtype": args.dtype,
+                    }
+                    torch.save(optimizer_checkpoint, f"{current_model_directory}/optimizer.pt")
+
+                    training_state_checkpoint = {
+                        "global_step": global_step,
+                        "update_step": update_step,
+                        "tokens_seen": tokens_seen,
+                        "tokens_seen_before": tokens_seen_before,
+                        "update_time": update_time,
+                    }
+                    with open(f"{current_model_directory}/training_state.json", "w") as f:
+                        json.dump(training_state_checkpoint, f, indent=4)
+
+                logger.warning(f"Graceful exit after signal at update_step {update_step}")
+                break
+
             # Stop training when planned total updates are reached
             if update_step >= total_training_steps:
                 break
@@ -1745,8 +1807,8 @@ def main(args):
                     with open(f"{current_model_directory}/training_state.json", "w") as f:
                         json.dump(training_state_checkpoint, f, indent=4)
 
-        # Early exit outer loop if we have reached the planned total updates
-        if update_step >= total_training_steps:
+        # Early exit outer loop if signaled or if we have reached the planned total updates
+        if _GRACEFUL_SAVE_REQUESTED or update_step >= total_training_steps:
             break
 
 

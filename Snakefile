@@ -411,6 +411,7 @@ rule train_350m:
         weight_decay=config["weight_decay"],
         dtype=config["dtype"],
         eval_every=config["eval_every"],
+        save_every=config.get("save_every", 1500),
         grad_clipping=config["grad_clipping"],
         max_length=config["max_length"],
         wandb_mode=config["wandb_mode"],
@@ -420,11 +421,11 @@ rule train_350m:
         job_name="350m_{tokenizer_id}_{vocab_size}",
         cpus_per_task=16,
         mem_mb=32768,  # 32G
-        runtime=to_minutes("2-00:00:00"),
+        runtime=to_minutes("1-00:00:00"),
         slurm_partition=config["slurm"]["gpu_partition"],
         constraint=config["slurm"]["gpu_constraint"],
         gpu=config["num_gpus"],
-        slurm_extra=f"--exclude={config['slurm']['gpu_exclude']}",
+        slurm_extra=f"--nice=500 --signal=B:USR1@300 --exclude={config['slurm']['gpu_exclude']}",
     log:
         out=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.err",
@@ -437,7 +438,7 @@ rule train_350m:
         RUN_NAME="350m_fineweb2_multi_{wildcards.tokenizer_id}_{wildcards.vocab_size}"
         SAVE_DIR="{params.ckpt_dir}/$RUN_NAME"
         MANIFEST_FILE="{params.ckpt_dir}/verified_resume_manifest.json"
-        SAVE_EVERY_VAL="2000"
+        SAVE_EVERY_VAL="{params.save_every}"
         mkdir -p "$SAVE_DIR"
 
         export MASTER_PORT=$((10000 + ${{SLURM_JOB_ID:-$$}} % 50000))
@@ -522,9 +523,29 @@ PY
             EXTRA_ARGS+=(--save_every "$SAVE_EVERY_VAL")
         fi
 
-        # 3. Launch distributed training
+        # 3. Strict GPU check: fail immediately instead of falling back to fewer GPUs or CPU
+        REQUESTED_GPUS={params.num_gpus}
+        AVAIL_GPUS=0
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            AVAIL_GPUS="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)"
+        fi
+        if [[ "${{AVAIL_GPUS:-0}}" -le 0 ]]; then
+            AVAIL_GPUS="$(python - <<'PY' 2>/dev/null || echo 0
+import torch
+print(torch.cuda.device_count() if torch.cuda.is_available() else 0)
+PY
+)"
+        fi
+
+        if ! [[ "${{AVAIL_GPUS:-0}}" =~ ^[0-9]+$ ]] || (( AVAIL_GPUS < REQUESTED_GPUS )); then
+            echo "ERROR: Requested $REQUESTED_GPUS GPUs for $RUN_NAME, but only ${AVAIL_GPUS:-0} CUDA GPU(s) are available." >&2
+            echo "Failing to avoid CPU or partial-GPU training." >&2
+            exit 1
+        fi
+
+        # Launch distributed training
         python -m torch.distributed.run \
-            --nproc_per_node {params.num_gpus} \
+            --nproc_per_node "$REQUESTED_GPUS" \
             --master_port "$MASTER_PORT" \
             torchrun_main.py \
             --model_config "{params.model_config}" \
