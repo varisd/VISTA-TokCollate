@@ -538,7 +538,7 @@ PY
         fi
 
         if ! [[ "${{AVAIL_GPUS:-0}}" =~ ^[0-9]+$ ]] || (( AVAIL_GPUS < REQUESTED_GPUS )); then
-            echo "ERROR: Requested $REQUESTED_GPUS GPUs for $RUN_NAME, but only ${AVAIL_GPUS:-0} CUDA GPU(s) are available." >&2
+            echo "ERROR: Requested $REQUESTED_GPUS GPUs for $RUN_NAME, but only ${{AVAIL_GPUS:-0}} CUDA GPU(s) are available." >&2
             echo "Failing to avoid CPU or partial-GPU training." >&2
             exit 1
         fi
