@@ -360,6 +360,104 @@ def prepare_parity_bpe_seed(seed_path: Path, output_dir: Path, special_tokens: l
     return clean_seed_path
 
 
+def format_tokenizer_id(tokenizer_type: str, evo_config: str | None = None) -> str:
+    """Return canonical tokenizer identifier used in paths and configs."""
+    if tokenizer_type == "evolutionary":
+        if not evo_config:
+            raise ValueError("evo_config is required when tokenizer_type='evolutionary'.")
+        return f"evolutionary.{evo_config}"
+    return tokenizer_type
+
+
+def resolve_tokenizer_output_dir(
+    output_prefix: Path,
+    tokenizer_type: str,
+    vocab_size: int,
+    evo_config: str | None = None,
+) -> Path:
+    """Unified output directory: <prefix>.<tokenizer_id>.<vocab_size>."""
+    tok_id = format_tokenizer_id(tokenizer_type, evo_config)
+    return Path(f"{output_prefix}.{tok_id}.{vocab_size}").resolve()
+
+
+def export_evolutionary_tokenizer_json(
+    output_dir: Path,
+    special_tokens: list[str],
+) -> Path:
+    """Create a minimal valid tokenizer.json (with added_tokens) from vocabulary.json."""
+    vocab_path = output_dir / "vocabulary.json"
+    if not vocab_path.is_file():
+        raise FileNotFoundError(f"Missing vocabulary.json at {vocab_path}")
+
+    payload = json.loads(vocab_path.read_text(encoding="utf-8"))
+    raw_vocab = payload.get("vocabulary", [])
+    if not isinstance(raw_vocab, list) or not raw_vocab:
+        raise ValueError(f"Invalid or empty vocabulary in {vocab_path}")
+
+    # Preserve order while ensuring special tokens are present
+    ordered_tokens: list[str] = []
+    seen: set[str] = set()
+    for tok in list(raw_vocab) + list(special_tokens):
+        if tok not in seen:
+            seen.add(tok)
+            ordered_tokens.append(tok)
+
+    vocab_map = {tok: idx for idx, tok in enumerate(ordered_tokens)}
+    unk_token = "<unk>" if "<unk>" in vocab_map else ordered_tokens[0]
+
+    tok = Tokenizer(BPE(unk_token=unk_token, fuse_unk=False))
+    tok.normalizer = Sequence([NFKC()])
+    tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    tok.decoder = ByteLevelDecoder()
+
+    # Write via tokenizers' native serializer, then guarantee added_tokens is present
+    tok_json_path = output_dir / "tokenizer.json"
+    tmp_path = output_dir / ".tokenizer.json.tmp"
+    # Build via temporary vocab import or direct JSON schema with vocab + added_tokens
+    added_tokens = [
+        {
+            "id": vocab_map[t],
+            "content": t,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": t in {"<unk>", "<pad>", "<bos>", "<eos>", "<mask>"},
+        }
+        for t in special_tokens
+        if t in vocab_map
+    ]
+    doc = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added_tokens,
+        "normalizer": {"type": "Sequence", "normalizers": [{"type": "NFKC"}]},
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": True,
+            "use_regex": True,
+        },
+        "post_processor": None,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True},
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": unk_token,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "vocab": vocab_map,
+            "merges": [],
+        },
+    }
+    tmp_path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, tok_json_path)
+    return tok_json_path
+
+
 def train_evolutionary(
     *,
     corpus_path: Path,
@@ -738,10 +836,12 @@ def main() -> int:
         logger.info("Per-language corpora ready (%d languages) at: %s", len(mono_files), corpora_dir)
         return 0
 
-    if tokenizer_type == "evolutionary":
-        output_dir = Path(f"{args.output_prefix}.evolutionary.{args.evo_config}.{args.vocab_size}").resolve()
-    else:
-        output_dir = Path(f"{args.output_prefix}.{tokenizer_type}.{args.vocab_size}").resolve()
+    output_dir = resolve_tokenizer_output_dir(
+        args.output_prefix,
+        tokenizer_type,
+        args.vocab_size,
+        evo_config=args.evo_config if tokenizer_type == "evolutionary" else None,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
 
     logger.info("Training %s tokenizer (vocab_size=%d, max_bytes=%s)", tokenizer_type, args.vocab_size, args.max_bytes)
@@ -797,6 +897,8 @@ def main() -> int:
             max_bytes=args.max_bytes,
             max_lines=args.max_lines,
         )
+        tok_json_path = export_evolutionary_tokenizer_json(output_dir, special_tokens)
+        logger.info("Exported tokenizer.json for evolutionary tokenizer: %s", tok_json_path)
         logger.info("Saved evolutionary tokenizer artifacts under: %s", output_dir)
         logger.info("Target vocab size: %d | Actual vocab size (pre-special-tokens): %d", args.vocab_size, actual_vocab_size)
         return 0
