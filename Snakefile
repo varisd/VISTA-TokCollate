@@ -27,8 +27,6 @@ ALL_TOKENIZER_IDS = list(BASELINE_TOKENIZERS) + [
 
 # Helper to resolve the main output file produced by train_tokenizer.py
 def tokenizer_artifact(tokenizer_id: str, vocab_size: str) -> str:
-    if tokenizer_id.startswith("evolutionary."):
-        return f"{TOK_PREFIX}.{tokenizer_id}.{vocab_size}/vocabulary.json"
     return f"{TOK_PREFIX}.{tokenizer_id}.{vocab_size}/tokenizer.json"
 
 
@@ -40,6 +38,15 @@ def to_minutes(time_str: str) -> int:
         days = int(d_part)
     parts = [int(x) for x in time_str.split(":")]
     return days * 1440 + parts[0] * 60 + parts[1]
+
+
+def build_gpu_slurm_extra(cfg: dict) -> str:
+    slurm_cfg = cfg.get("slurm", {})
+    parts = ["--nice=500", "--signal=B:USR1@300"]
+    excl = str(slurm_cfg.get("gpu_exclude", "") or "").strip()
+    if excl and excl.lower() not in {"none", "null", "none assigned"}:
+        parts.append(f"--exclude={excl}")
+    return " ".join(parts)
 
 
 # Ensure log directories exist before Slurm writes stdout/stderr
@@ -293,7 +300,7 @@ rule train_evolutionary_tokenizer:
             else []
         ),
     output:
-        artifact=f"{TOK_PREFIX}.evolutionary.{{evo_config}}.{{vocab_size}}/vocabulary.json",
+        artifact=f"{TOK_PREFIX}.evolutionary.{{evo_config}}.{{vocab_size}}/tokenizer.json",
     wildcard_constraints:
         evo_config="|".join(EVO_CONFIGS),
         vocab_size="|".join(VOCAB_SIZES),
@@ -425,7 +432,7 @@ rule train_350m:
         slurm_partition=config["slurm"]["gpu_partition"],
         constraint=config["slurm"]["gpu_constraint"],
         gpu=config["num_gpus"],
-        slurm_extra=f"--nice=500 --signal=B:USR1@300 --exclude={config['slurm']['gpu_exclude']}",
+        slurm_extra=build_gpu_slurm_extra(config),
     log:
         out=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.out",
         err=f"{LOGS_DIR}/train_350m_{{tokenizer_id}}_{{vocab_size}}.err",
